@@ -1,0 +1,680 @@
+import { esc, money, money0, segBar, hbars, stackedColumns, lineArea } from './charts.js';
+
+/* ---------------- storage ---------------- */
+const KEY = 'pocket-budget.v1';
+const $ = s => document.querySelector(s);
+const uid = () => Math.random().toString(36).slice(2, 10);
+const clone = o => JSON.parse(JSON.stringify(o));
+
+const DEFAULT_SETTINGS = { payday: 24, weekendRule: 'before', currency: 'GBP', split: { expense: 68, guilt: 15, save: 17 }, theme: 'auto' };
+let S = load();
+let undoSnap = null;
+
+function load() {
+  try { const raw = localStorage.getItem(KEY); return raw ? normalise(JSON.parse(raw)) : null; } catch { return null; }
+}
+function normalise(d) {
+  if (!d || typeof d !== 'object' || !Array.isArray(d.items) || typeof d.months !== 'object') throw new Error('Not a Pocket Budget file');
+  d.settings = { ...DEFAULT_SETTINGS, ...(d.settings || {}), split: { ...DEFAULT_SETTINGS.split, ...(d.settings?.split || {}) } };
+  d.goals = (d.goals || []).map(g => typeof g === 'string' ? { id: uid(), text: g, done: false } : g);
+  for (const m of Object.values(d.months)) { m.income ??= []; m.ov ??= {}; m.extras ??= []; m.moves ??= []; if (m.guilt === undefined) m.guilt = null; }
+  d.version = 1;
+  return d;
+}
+function save() { localStorage.setItem(KEY, JSON.stringify(S)); }
+function snapshot() { undoSnap = clone(S); }
+function undo() { if (undoSnap) { S = undoSnap; undoSnap = null; save(); render(); toast('Undone'); } }
+
+/* ---------------- pay cycles ---------------- */
+// A cycle is keyed by the month it ENDS in: "2026-12" runs from payday in Nov to the day before payday in Dec.
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const parseKey = k => { const [y, m] = k.split('-').map(Number); return { y, m: m - 1 }; };
+const mkKey = (y, m) => { const d = new Date(y, m, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+const addMonths = (k, n) => { const { y, m } = parseKey(k); return mkKey(y, m + n); };
+const keyLabel = k => { const { y, m } = parseKey(k); return `${LONG[m]} ${y}`; };
+const keyShort = k => MONTHS[parseKey(k).m];
+
+function paydayIn(y, m) {
+  const dim = new Date(y, m + 1, 0).getDate();
+  const d = new Date(y, m, Math.min(S.settings.payday, dim));
+  if (S.settings.weekendRule === 'before') while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
+  if (S.settings.weekendRule === 'after') while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+  return d;
+}
+function cycleRange(k) {
+  const { y, m } = parseKey(k);
+  const start = paydayIn(y, m - 1);
+  const end = paydayIn(y, m); end.setDate(end.getDate() - 1);
+  return { start, end };
+}
+function currentKey(today = new Date()) {
+  const t = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const k = mkKey(t.getFullYear(), t.getMonth());
+  return t >= paydayIn(t.getFullYear(), t.getMonth()) ? addMonths(k, 1) : k;
+}
+const fmtDay = d => d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+const fmtShort = d => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+
+/* ---------------- model ---------------- */
+const KINDS = { expense: 'Expense', debt: 'Debt payment', saving: 'Saving' };
+const POTS = {
+  expense: { name: 'Expenses', color: 'var(--pot-expense)' },
+  guilt: { name: 'Guilt-free', color: 'var(--pot-guilt)' },
+  save: { name: 'Savings', color: 'var(--pot-save)' },
+};
+const potOf = kind => kind === 'saving' ? 'save' : 'expense';
+const CATEGORIES = ['Household', 'Bills', 'Car', 'Insurance', 'Subscriptions', 'Kids', 'Travel', 'Health & fitness', 'Debt', 'Savings', 'Charity', 'Other'];
+const round2 = v => Math.round(v * 100) / 100;
+
+const activeIn = (it, k) => it.from <= k && (!it.until || k <= it.until);
+const getMonth = k => S.months[k];
+function ensureMonth(k) { return S.months[k] ??= { income: [], ov: {}, extras: [], moves: [], guilt: null }; }
+
+function lastIncomeBefore(k) {
+  const keys = Object.keys(S.months).filter(x => x < k && S.months[x].income.length).sort();
+  return keys.length ? S.months[keys.at(-1)].income : [];
+}
+
+function monthView(k) {
+  const m = getMonth(k) || { income: [], ov: {}, extras: [], moves: [], guilt: null };
+  const income = round2(m.income.reduce((s, i) => s + (+i.amount || 0), 0));
+  const split = S.settings.split;
+  const movedFrom = {}; const movedTo = { expense: 0, guilt: 0, float: 0 };
+  for (const mv of m.moves) { movedFrom[mv.from] = (movedFrom[mv.from] || 0) + mv.amount; movedTo[mv.to] = (movedTo[mv.to] || 0) + mv.amount; }
+  const lines = S.items.filter(it => activeIn(it, k)).map(it => {
+    const ov = m.ov[it.id] || {};
+    const planned = ov.amount ?? it.amount;
+    const moved = movedFrom[it.id] || 0;
+    const effective = ov.skip ? 0 : Math.max(0, round2(planned - moved));
+    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base: it.amount, planned, moved, effective, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== it.amount, pot: potOf(it.kind) };
+  });
+  const extras = m.extras.map(x => ({ ...x, extra: true, effective: +x.amount || 0, kind: x.pot === 'save' ? 'saving' : 'expense', paid: !!x.paid }));
+  const sum = arr => round2(arr.reduce((s, l) => s + l.effective, 0));
+  const allowance = {
+    expense: round2(income * split.expense / 100 + movedTo.expense),
+    guilt: round2(income * split.guilt / 100 + movedTo.guilt),
+    save: round2(income * split.save / 100 - (movedTo.expense + movedTo.guilt + movedTo.float)),
+  };
+  const guiltBase = m.guilt ?? Math.floor(income * split.guilt / 100);
+  const planned = {
+    expense: sum([...lines, ...extras].filter(l => l.pot === 'expense' || (l.extra && l.pot === 'expense'))),
+    save: sum([...lines.filter(l => l.pot === 'save'), ...extras.filter(x => x.pot === 'save')]),
+    guilt: round2(guiltBase + movedTo.guilt),
+  };
+  const out = round2(planned.expense + planned.save + planned.guilt);
+  const float = round2(income - out);
+  const all = [...lines, ...extras].filter(l => !l.skip && l.effective > 0);
+  const paidCount = all.filter(l => l.paid).length;
+  return { k, m, income, lines, extras, allowance, planned, out, float, guiltBase, moves: m.moves, paidCount, totalCount: all.length, exists: !!getMonth(k) };
+}
+
+function byCategory(v) {
+  const map = {};
+  for (const l of [...v.lines, ...v.extras]) if (l.pot === 'expense' && l.effective > 0) map[l.category || 'Other'] = (map[l.category || 'Other'] || 0) + l.effective;
+  return Object.entries(map).map(([label, value]) => ({ label, value: round2(value) })).sort((a, b) => b.value - a.value);
+}
+
+/* ---------------- ui state ---------------- */
+const ui = { tab: 'home', month: null, planFilter: 'active', insightsSel: -1, showTable: false };
+
+/* ---------------- render ---------------- */
+function render() {
+  applyTheme();
+  document.querySelectorAll('#tabbar button').forEach(b => b.dataset.tab === ui.tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+  $('#tabbar').hidden = !S;
+  const v = $('#view');
+  if (!S) { v.innerHTML = welcome(); return; }
+  ui.month ??= currentKey();
+  v.innerHTML = { home: homeView, month: monthTab, plan: planView, insights: insightsView }[ui.tab]();
+}
+
+function applyTheme() {
+  const t = S?.settings.theme || 'auto';
+  if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.dataset.theme = t;
+}
+
+function welcome() {
+  return `<div class="welcome">
+    <h1>Your money, month by month.</h1>
+    <p>Pocket Budget keeps your budget on this phone only. Nothing is sent anywhere. Start with a budget file, or build one from scratch.</p>
+    <div class="action-list">
+      <button class="btn block" data-act="import">Import a budget file</button>
+      <button class="btn secondary block" data-act="fresh">Start from scratch</button>
+    </div>
+  </div>`;
+}
+
+function cycleHeader(k, { pager = false } = {}) {
+  const { start, end } = cycleRange(k);
+  return `<div class="cycle-head">
+    <div><h1>${keyLabel(k)}</h1><div class="dates">${fmtDay(start)} to ${fmtDay(end)}</div></div>
+    ${pager ? `<div class="pager"><button data-act="prev" aria-label="Previous month">‹</button><button data-act="next" aria-label="Next month">›</button></div>` : ''}
+  </div>`;
+}
+
+function incomeBanner(v) {
+  if (v.income > 0) return '';
+  const last = lastIncomeBefore(v.k);
+  const { start } = cycleRange(v.k);
+  return `<div class="banner"><div class="main"><b>Add your salary</b><br><span class="muted small">Paid ${fmtDay(start)}${last.length ? `. Last time it was ${money(last.reduce((s, i) => s + +i.amount, 0))}` : ''}.</span></div>
+    <button class="btn" data-act="income">Add</button></div>`;
+}
+
+function homeView() {
+  const k = currentKey();
+  const v = monthView(k);
+  const { start, end } = cycleRange(k);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const next = new Date(end); next.setDate(next.getDate() + 1);
+  const daysLeft = Math.round((next - today) / 864e5);
+  const cats = byCategory(v);
+  const parts = [
+    { label: 'Expenses', value: v.planned.expense, color: POTS.expense.color },
+    { label: 'Guilt-free', value: v.planned.guilt, color: POTS.guilt.color },
+    { label: 'Savings', value: v.planned.save, color: POTS.save.color },
+    { label: 'Float', value: Math.max(0, v.float), color: 'var(--pot-float)', cls: 'float' },
+  ];
+  return `${cycleHeader(k)}
+  ${incomeBanner(v)}
+  <div class="card">
+    <div class="hero-label">Float this month</div>
+    <div class="hero ${v.float < 0 ? 'neg' : ''}">${money(v.float)}</div>
+    <div class="muted small">${v.float < 0 ? 'You have planned more than comes in. Skip or move something to balance it.' : 'Left after everything planned for this pay cycle.'}</div>
+    <div class="chips">
+      <span class="chip">In ${money0(v.income)}</span>
+      <span class="chip">Out ${money0(v.out)}</span>
+      <span class="chip">${daysLeft} day${daysLeft === 1 ? '' : 's'} to payday (${fmtShort(next)})</span>
+    </div>
+    ${v.income > 0 ? segBar(parts, 'How this month\'s income is split') : ''}
+  </div>
+  <div class="card">
+    <h2>Pots</h2>
+    <p class="sub">Your ${S.settings.split.expense} / ${S.settings.split.guilt} / ${S.settings.split.save} split against what's planned</p>
+    ${['expense', 'guilt', 'save'].map(p => potMeter(p, v)).join('')}
+  </div>
+  <div class="card">
+    <div class="row-between"><h2>Where it goes</h2><button class="btn ghost" data-act="tab" data-tab="month">See all</button></div>
+    <p class="sub">Expenses by category this pay cycle</p>
+    ${cats.length ? hbars(cats.slice(0, 7), 'var(--pot-expense)') : '<div class="empty">Nothing planned yet.</div>'}
+  </div>
+  <div class="card">
+    <div class="row-between"><h2>Paid so far</h2><span class="muted small">${v.paidCount} of ${v.totalCount}</span></div>
+    <div class="meter" role="img" aria-label="${v.paidCount} of ${v.totalCount} payments ticked off"><i style="width:${v.totalCount ? v.paidCount / v.totalCount * 100 : 0}%;background:var(--good)"></i></div>
+    <p class="sub" style="margin:6px 0 0">Tick payments off on the Budget tab as they leave your account.</p>
+  </div>`;
+}
+
+function potMeter(p, v) {
+  const a = v.allowance[p], pl = v.planned[p];
+  const pct = a > 0 ? Math.min(100, pl / a * 100) : 0;
+  const diff = round2(a - pl);
+  const over = diff < 0;
+  const mover = p === 'save' ? 'over target' : 'over';
+  const status = p === 'save'
+    ? (over ? `<span class="status ok">▲ ${money(-diff)} above target</span>` : `<span class="status ${diff > 0.5 ? 'bad' : 'ok'}">${diff > 0.5 ? '▼' : '✓'} ${diff > 0.5 ? money(diff) + ' below target' : 'On target'}</span>`)
+    : (over ? `<span class="status bad">▲ ${money(-diff)} ${mover}</span>` : `<span class="status ok">✓ ${money(diff)} spare</span>`);
+  return `<div class="pot">
+    <div class="row-between"><span class="name"><i class="key" style="background:${POTS[p].color}"></i>${POTS[p].name}</span><span class="fig num">${money(pl)} <span class="muted">of ${money0(a)}</span></span></div>
+    <div class="meter ${over && p !== 'save' ? 'over' : ''}" role="img" aria-label="${POTS[p].name}: ${money(pl)} planned of ${money(a)}"><i style="width:${pct}%;background:${POTS[p].color}"></i></div>
+    ${status}
+  </div>`;
+}
+
+const checkSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+
+function lineRow(l) {
+  const meta = [];
+  if (l.extra) meta.push('<span class="tag blue">One-off</span>');
+  else meta.push(`<span>${esc(l.category || KINDS[l.kind])}</span>`);
+  if (l.skip) meta.push('<span class="tag">Skipped this month</span>');
+  if (l.overridden && !l.skip) meta.push(`<span class="tag warn">Usually ${money(l.base)}</span>`);
+  if (l.moved) meta.push(`<span class="tag warn">${money(l.moved)} moved out</span>`);
+  if (!l.extra && l.it.until) meta.push(`<span class="tag">Ends after ${keyShort(l.it.until)}</span>`);
+  const showWas = (l.moved && !l.skip);
+  return `<div class="item ${l.skip ? 'skipped' : ''}" style="padding-right:10px">
+    <button class="check ${l.paid ? 'on' : ''}" data-act="paid" data-id="${l.id}" data-extra="${l.extra ? 1 : ''}" aria-pressed="${l.paid}" aria-label="Mark ${esc(l.name)} paid" ${l.skip ? 'disabled style="opacity:.3"' : ''}>${l.paid ? checkSvg : ''}</button>
+    <button class="main" style="background:none;border:0;padding:0;text-align:left" data-act="${l.extra ? 'extra' : 'line'}" data-id="${l.id}">
+      <div class="title">${esc(l.name)}</div><div class="meta">${meta.join('')}</div>
+    </button>
+    <button class="amt" style="background:none;border:0;padding:0" data-act="${l.extra ? 'extra' : 'line'}" data-id="${l.id}">${money(l.skip ? l.planned : l.effective)}${showWas ? `<s>${money(l.planned)}</s>` : ''}</button>
+  </div>`;
+}
+
+function section(title, total, body, extra = '') {
+  return `<div class="section-title"><h3>${title}</h3><span class="total">${total}</span></div>${extra}<div class="list">${body || '<div class="empty small">Nothing here this month.</div>'}</div>`;
+}
+
+function monthTab() {
+  const k = ui.month;
+  const v = monthView(k);
+  const savings = v.lines.filter(l => l.pot === 'save');
+  const debts = v.lines.filter(l => l.kind === 'debt');
+  const exp = [...v.lines.filter(l => l.kind === 'expense'), ...v.extras.filter(x => x.pot === 'expense')]
+    .sort((a, b) => (a.skip - b.skip) || (b.effective - a.effective));
+  const tot = arr => money(arr.reduce((s, l) => s + l.effective, 0));
+  const incomeRows = v.m.income.map(i => `<button class="item" data-act="income"><span class="dot" style="background:var(--good)"></span><span class="main"><span class="title">${esc(i.name)}</span></span><span class="amt">${money(i.amount)}</span></button>`).join('');
+  const moves = v.moves.map(mv => {
+    const from = S.items.find(i => i.id === mv.from);
+    return `<button class="item" data-act="move-del" data-id="${mv.id}"><span class="dot" style="background:var(--pot-${mv.to === 'float' ? 'float' : mv.to})"></span><span class="main"><span class="title">${esc(from?.name || 'Savings')} → ${mv.to === 'float' ? 'Float' : POTS[mv.to].name}</span><span class="meta">${esc(mv.note || 'Redistributed this month')} · tap to undo</span></span><span class="amt">${money(mv.amount)}</span></button>`;
+  }).join('');
+  return `${cycleHeader(k, { pager: true })}
+  ${k !== currentKey() ? `<button class="btn ghost" data-act="today">Back to this month</button>` : ''}
+  ${incomeBanner(v)}
+  <div class="card" style="padding:14px 16px">
+    <div class="row-between"><span class="muted small">Float</span><span class="num" style="font-weight:650;font-size:20px;${v.float < 0 ? 'color:var(--critical-ink)' : ''}">${money(v.float)}</span></div>
+    <div class="row-between small" style="margin-top:6px"><span class="muted">In ${money0(v.income)} · Out ${money0(v.out)}</span><span class="muted">${v.paidCount}/${v.totalCount} paid</span></div>
+  </div>
+  ${section('Income', money(v.income), incomeRows || '', '')}
+  ${section('Expenses', tot(exp), exp.map(lineRow).join(''))}
+  ${debts.length ? section('Debt payments', tot(debts), debts.map(lineRow).join('')) : ''}
+  ${section('Savings', tot(savings), savings.map(lineRow).join(''))}
+  ${moves ? section('Redistributed', '', moves) : ''}
+  ${section('Guilt-free', money(v.planned.guilt), `<button class="item" data-act="guilt"><span class="dot" style="background:var(--pot-guilt)"></span><span class="main"><span class="title">Guilt-free spending</span><span class="meta">Allowance ${money(v.allowance.guilt)}${v.m.guilt == null ? ' · set from your split' : ''}</span></span><span class="amt">${money(v.planned.guilt)}</span></button>`)}
+  <div class="btn-row" style="margin-top:16px">
+    <button class="btn secondary" data-act="add-extra">+ One-off</button>
+    <button class="btn secondary" data-act="move">Move savings</button>
+  </div>
+  <button class="fab" data-act="add-item" aria-label="Add a regular payment">+</button>`;
+}
+
+function planView() {
+  const k = currentKey();
+  const f = ui.planFilter;
+  const items = S.items.filter(it => f === 'all' || (f === 'active' ? activeIn(it, k) || it.from > k : !(activeIn(it, k) || it.from > k)));
+  const groups = [['expense', 'Expenses'], ['debt', 'Debts'], ['saving', 'Savings']];
+  const subs = S.items.filter(it => it.category === 'Subscriptions' && activeIn(it, k));
+  const subTotal = subs.reduce((s, i) => s + i.amount, 0);
+  const body = groups.map(([kind, title]) => {
+    const list = items.filter(i => i.kind === kind).sort((a, b) => b.amount - a.amount);
+    if (!list.length) return '';
+    return section(title, f === 'active' ? money(list.filter(i => activeIn(i, k)).reduce((s, i) => s + i.amount, 0)) + '/mo' : '', list.map(it => {
+      const ended = it.until && it.until < k;
+      const meta = [`<span>${esc(it.category || '')}</span>`];
+      if (ended) meta.push(`<span class="tag">Ended ${keyShort(it.until)} ${parseKey(it.until).y}</span>`);
+      else if (it.until) meta.push(`<span class="tag">Ends after ${keyShort(it.until)}</span>`);
+      if (it.from > k) meta.push(`<span class="tag blue">Starts ${keyShort(it.from)}</span>`);
+      if (it.balance != null && it.kind !== 'expense') meta.push(`<span class="tag ${it.kind === 'debt' ? 'warn' : 'good'}">Balance ${money0(it.balance)}</span>`);
+      return `<button class="item ${ended ? 'skipped' : ''}" data-act="edit-item" data-id="${it.id}"><span class="main"><span class="title">${esc(it.name)}</span><span class="meta">${meta.join('')}</span></span><span class="amt">${money(it.amount)}</span></button>`;
+    }).join(''));
+  }).join('');
+  return `<div class="cycle-head"><div><h1>Regular payments</h1><div class="dates">Standing orders, direct debits and savings</div></div></div>
+    <div class="stat-grid" style="margin:12px 0">
+      <div class="stat"><div class="l">Subscriptions</div><div class="v">${money0(subTotal)}<span class="muted small">/mo</span></div><div class="d">${money0(subTotal * 12)} a year · ${subs.length} active</div></div>
+      <div class="stat"><div class="l">Regulars total</div><div class="v">${money0(S.items.filter(i => activeIn(i, k)).reduce((s, i) => s + i.amount, 0))}<span class="muted small">/mo</span></div><div class="d">${S.items.filter(i => activeIn(i, k)).length} active</div></div>
+    </div>
+    <div class="filters" role="group" aria-label="Filter">${[['active', 'Active'], ['ended', 'Ended'], ['all', 'All']].map(([id, l]) => `<button data-act="plan-filter" data-f="${id}" aria-pressed="${f === id}">${l}</button>`).join('')}</div>
+    ${body || '<div class="empty">Nothing here.</div>'}
+    <button class="fab" data-act="add-item" aria-label="Add a regular payment">+</button>`;
+}
+
+function insightsView() {
+  const cur = currentKey();
+  const keys = Array.from({ length: 12 }, (_, i) => addMonths(cur, i - 11));
+  const views = keys.map(monthView);
+  const sel = ui.insightsSel >= 0 ? ui.insightsSel : 11;
+  const sv = views[sel];
+  const series = [
+    { name: 'Expenses', color: 'var(--pot-expense)', values: views.map(v => v.planned.expense) },
+    { name: 'Guilt-free', color: 'var(--pot-guilt)', values: views.map(v => v.planned.guilt) },
+    { name: 'Savings', color: 'var(--pot-save)', values: views.map(v => v.planned.save) },
+  ];
+  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null) };
+  const withIncome = views.filter(v => v.income > 0);
+  const avgOut = withIncome.length ? withIncome.reduce((s, v) => s + v.out, 0) / withIncome.length : 0;
+  const saved = views.reduce((s, v) => s + v.planned.save, 0);
+  const debts = S.items.filter(i => i.kind === 'debt' && (i.balance || 0) > 0);
+  const debtTotal = debts.reduce((s, d) => s + d.balance, 0);
+  const savingsBal = S.items.filter(i => i.kind === 'saving' && i.balance > 0);
+  const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Exp.</th><th>G-free</th><th>Save</th><th>Float</th></tr></thead><tbody>${views.map(v => `<tr><td>${keyShort(v.k)}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.planned.expense)}</td><td class="num">${money0(v.planned.guilt)}</td><td class="num">${money0(v.planned.save)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table>`;
+  const cats = byCategory(sv);
+  const debtRows = debts.map(d => {
+    const pay = d.amount;
+    const months = pay > 0 ? Math.ceil(d.balance / pay) : null;
+    let sub = 'No regular payment set';
+    if (months) { const done = addMonths(cur, months); sub = `${months} months at ${money0(pay)} · clear by ${keyShort(done)} ${parseKey(done).y}`; }
+    return { label: d.name, value: d.balance, sub };
+  });
+  return `<div class="cycle-head"><div><h1>Insights</h1><div class="dates">Last 12 pay cycles</div></div></div>
+  <div class="stat-grid" style="margin:12px 0">
+    <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with income</div></div>
+    <div class="stat"><div class="l">Saved in 12 months</div><div class="v">${money0(saved)}</div><div class="d">planned into savings</div></div>
+    <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">${debts.length} balance${debts.length === 1 ? '' : 's'}</div></div>
+    <div class="stat"><div class="l">Savings held</div><div class="v">${money0(savingsBal.reduce((s, i) => s + i.balance, 0))}</div><div class="d">balances you've entered</div></div>
+  </div>
+  <div class="card">
+    <div class="row-between"><h2>Month by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
+    <p class="sub">What went where each pay cycle. Tap a month for its detail.</p>
+    ${ui.showTable ? table : stackedColumns({ labels: keys.map(keyShort), series, line, selected: sel })}
+    <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key line" style="background:var(--ink)"></i>Income</span></div>
+  </div>
+  <div class="card">
+    <h2>${keyLabel(keys[sel])} by category</h2>
+    <p class="sub">Expenses only</p>
+    ${cats.length ? hbars(cats, 'var(--pot-expense)') : '<div class="empty">No data for this month.</div>'}
+  </div>
+  <div class="card">
+    <h2>Debts</h2>
+    <p class="sub">Outstanding balances and when they'd clear at the current payment</p>
+    ${debtRows.length ? hbars(debtRows, 'var(--debt)') : '<div class="empty small">No debt balances entered. Add a balance to a debt on the Regulars tab.</div>'}
+  </div>
+  ${savingsBal.length ? `<div class="card"><h2>Savings balances</h2><p class="sub">As last entered</p>${hbars(savingsBal.map(s => ({ label: s.name, value: s.balance, sub: s.amount ? `+${money0(s.amount)}/mo` : '' })), 'var(--pot-save)')}</div>` : ''}
+  <div class="card">
+    <div class="row-between"><h2>Goals</h2><button class="btn ghost" data-act="add-goal">Add</button></div>
+    ${S.goals.length ? S.goals.map(g => `<div class="goal"><button class="check ${g.done ? 'on' : ''}" data-act="goal" data-id="${g.id}" aria-pressed="${g.done}" aria-label="${esc(g.text)}">${g.done ? checkSvg : ''}</button><span style="flex:1;${g.done ? 'text-decoration:line-through;color:var(--ink-2)' : ''}">${esc(g.text)}</span><button class="icon-btn" data-act="goal-del" data-id="${g.id}" aria-label="Remove goal">×</button></div>`).join('') : '<p class="sub">No goals yet.</p>'}
+  </div>`;
+}
+
+/* ---------------- sheets ---------------- */
+function openSheet(html) {
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="grab"></div>${html}`;
+  sh.hidden = false; $('#scrim').hidden = false;
+  const first = sh.querySelector('input:not([type=hidden]),select');
+  if (first && !first.dataset.nofocus) setTimeout(() => first.focus(), 50);
+}
+function closeSheet() { $('#sheet').hidden = true; $('#scrim').hidden = true; $('#sheet').innerHTML = ''; }
+const moneyField = (name, label, value, extra = '') => `<label class="field"><span>${label}</span><div class="money-input"><input name="${name}" type="number" inputmode="decimal" step="0.01" min="0" value="${value ?? ''}" ${extra}></div></label>`;
+const num = v => round2(parseFloat(String(v).replace(/[£,]/g, '')) || 0);
+
+function lineSheet(id) {
+  const v = monthView(ui.month);
+  const l = v.lines.find(x => x.id === id); if (!l) return;
+  const it = l.it;
+  openSheet(`<h2>${esc(it.name)}</h2>
+    <p class="sub">${esc(KINDS[it.kind])} · ${esc(it.category || '')} · usually ${money(it.amount)} a month${it.balance != null ? ` · balance ${money(it.balance)}` : ''}</p>
+    <form data-form="line" data-id="${id}">
+      ${moneyField('amount', `Amount for ${keyLabel(ui.month)} only`, l.planned)}
+      <div class="btn-row"><button class="btn" type="submit">Save for this month</button>${l.overridden ? `<button class="btn secondary" type="button" data-act="line-reset" data-id="${id}">Use usual</button>` : ''}</div>
+    </form>
+    <div class="action-list">
+      <button class="btn secondary" data-act="line-skip" data-id="${id}">${l.skip ? 'Include it this month again' : 'Skip this month only'}</button>
+      ${it.kind === 'saving' && !l.skip ? `<button class="btn secondary" data-act="move" data-id="${id}">Move some into spending</button>` : ''}
+      <button class="btn secondary" data-act="edit-item" data-id="${id}">Edit the regular payment</button>
+      <button class="btn secondary" data-act="stop" data-id="${id}">Stop it after ${keyLabel(addMonths(ui.month, -1)).split(' ')[0]} (cancel from this month)</button>
+      <button class="btn danger" data-act="delete-item" data-id="${id}">Delete from every month</button>
+    </div>`);
+}
+
+function itemSheet(id) {
+  const it = id ? S.items.find(i => i.id === id) : { kind: 'expense', category: 'Bills', amount: '', from: ui.tab === 'month' ? ui.month : currentKey(), until: null };
+  if (!it) return;
+  const monthOpts = sel => { const c = currentKey(); return Array.from({ length: 30 }, (_, i) => addMonths(c, i - 15)).map(k => `<option value="${k}" ${k === sel ? 'selected' : ''}>${keyLabel(k)}</option>`).join(''); };
+  openSheet(`<h2>${id ? 'Edit regular payment' : 'New regular payment'}</h2>
+    <p class="sub">${id ? 'Changes apply to every month that hasn\'t been changed by hand.' : 'Something that goes out every pay cycle.'}</p>
+    <form data-form="item" data-id="${id || ''}">
+      <label class="field"><span>Name</span><input name="name" required value="${esc(it.name || '')}" placeholder="e.g. Netflix" autocomplete="off"></label>
+      <label class="field"><span>Type</span><select name="kind">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${k === it.kind ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      ${moneyField('amount', 'Monthly amount', it.amount, 'required')}
+      <label class="field"><span>Category</span><select name="category">${CATEGORIES.map(c => `<option ${c === it.category ? 'selected' : ''}>${c}</option>`).join('')}${!CATEGORIES.includes(it.category) && it.category ? `<option selected>${esc(it.category)}</option>` : ''}</select></label>
+      ${moneyField('balance', 'Balance (optional, for debts and savings)', it.balance ?? '', 'min="-1000000"')}
+      <label class="field"><span>Starts in</span><select name="from">${monthOpts(it.from)}</select></label>
+      <label class="field"><span>Last month</span><select name="until"><option value="">Keeps going</option>${monthOpts(it.until)}</select></label>
+      <label class="field"><span>Note</span><input name="note" value="${esc(it.note || '')}" autocomplete="off"></label>
+      <button class="btn block" type="submit">${id ? 'Save changes' : 'Add payment'}</button>
+    </form>
+    ${id ? `<div class="action-list"><button class="btn danger" data-act="delete-item" data-id="${id}">Delete from every month</button></div>` : ''}`);
+}
+
+function incomeSheet() {
+  const k = ui.tab === 'home' ? currentKey() : ui.month;
+  const m = getMonth(k);
+  const rows = (m?.income.length ? m.income : lastIncomeBefore(k).map(i => ({ ...i, id: uid() }))).map(i => ({ ...i }));
+  if (!rows.length) rows.push({ id: uid(), name: 'Salary', amount: '' });
+  const { start } = cycleRange(k);
+  openSheet(`<h2>Income for ${keyLabel(k)}</h2>
+    <p class="sub">Pay day ${fmtDay(start)}. ${m?.income.length ? '' : 'Filled in from last month, change it to what actually landed.'}</p>
+    <form data-form="income" data-k="${k}">
+      ${rows.map((r, i) => `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label class="field"><span>Source</span><input name="n${i}" value="${esc(r.name)}"></label>
+        ${moneyField('a' + i, 'Amount', r.amount)}</div>`).join('')}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label class="field"><span>Other income</span><input name="n${rows.length}" placeholder="e.g. Bonus" data-nofocus="1"></label>
+        ${moneyField('a' + rows.length, 'Amount', '', 'data-nofocus="1"')}</div>
+      <input type="hidden" name="count" value="${rows.length + 1}">
+      <button class="btn block" type="submit">Save income</button>
+    </form>`);
+}
+
+function guiltSheet() {
+  const v = monthView(ui.month);
+  openSheet(`<h2>Guilt-free spending</h2>
+    <p class="sub">Your ${S.settings.split.guilt}% allowance for ${keyLabel(ui.month)} is ${money(v.allowance.guilt)}.</p>
+    <form data-form="guilt">${moneyField('amount', 'Amount to set aside', v.guiltBase)}
+    <div class="btn-row"><button class="btn" type="submit">Save</button><button class="btn secondary" type="button" data-act="guilt-reset">Use allowance</button></div></form>`);
+}
+
+function moveSheet(fromId) {
+  const v = monthView(ui.month);
+  const savings = v.lines.filter(l => l.pot === 'save' && !l.skip && l.effective > 0);
+  if (!savings.length) { toast('No savings going out this month to move'); return; }
+  openSheet(`<h2>Move savings into spending</h2>
+    <p class="sub">Take some of a standing order for ${keyLabel(ui.month)} and use it elsewhere. Only this month changes.</p>
+    <form data-form="move">
+      <label class="field"><span>From</span><select name="from">${savings.map(l => `<option value="${l.id}" ${l.id === fromId ? 'selected' : ''}>${esc(l.name)} (${money(l.effective)})</option>`).join('')}</select></label>
+      ${moneyField('amount', 'How much', '', 'required')}
+      <label class="field"><span>Into</span><select name="to"><option value="expense">Expenses</option><option value="guilt">Guilt-free</option><option value="float">Float (keep it spare)</option></select></label>
+      <label class="field"><span>Reason (optional)</span><input name="note" placeholder="e.g. Car repair"></label>
+      <button class="btn block" type="submit">Move it</button>
+    </form>`);
+}
+
+function extraSheet(id) {
+  const m = ensureMonth(ui.month);
+  const x = id ? m.extras.find(e => e.id === id) : { name: '', amount: '', pot: 'expense', category: 'Other' };
+  openSheet(`<h2>${id ? 'One-off payment' : 'Add a one-off'}</h2>
+    <p class="sub">Only in ${keyLabel(ui.month)}.</p>
+    <form data-form="extra" data-id="${id || ''}">
+      <label class="field"><span>Name</span><input name="name" required value="${esc(x.name)}" placeholder="e.g. Birthday present"></label>
+      ${moneyField('amount', 'Amount', x.amount, 'required')}
+      <label class="field"><span>Pot</span><select name="pot"><option value="expense" ${x.pot === 'expense' ? 'selected' : ''}>Expenses</option><option value="save" ${x.pot === 'save' ? 'selected' : ''}>Savings</option></select></label>
+      <label class="field"><span>Category</span><select name="category">${CATEGORIES.map(c => `<option ${c === x.category ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
+      <button class="btn block" type="submit">Save</button>
+    </form>
+    ${id ? `<div class="action-list"><button class="btn danger" data-act="extra-del" data-id="${id}">Remove</button></div>` : ''}`);
+}
+
+function settingsSheet() {
+  const s = S?.settings || DEFAULT_SETTINGS;
+  openSheet(`<h2>Settings</h2>
+    <form data-form="settings">
+      <label class="field"><span>Pay day (day of the month)</span><input name="payday" type="number" min="1" max="31" inputmode="numeric" value="${s.payday}" data-nofocus="1"></label>
+      <label class="field"><span>If pay day falls on a weekend</span><select name="weekendRule">
+        <option value="before" ${s.weekendRule === 'before' ? 'selected' : ''}>Paid the Friday before</option>
+        <option value="after" ${s.weekendRule === 'after' ? 'selected' : ''}>Paid the Monday after</option>
+        <option value="none" ${s.weekendRule === 'none' ? 'selected' : ''}>Paid on the day</option></select></label>
+      <span class="muted small">Income split (%)</span>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+        <label class="field"><span>Expenses</span><input name="se" type="number" min="0" max="100" inputmode="numeric" value="${s.split.expense}"></label>
+        <label class="field"><span>Guilt-free</span><input name="sg" type="number" min="0" max="100" inputmode="numeric" value="${s.split.guilt}"></label>
+        <label class="field"><span>Savings</span><input name="ss" type="number" min="0" max="100" inputmode="numeric" value="${s.split.save}"></label>
+      </div>
+      <label class="field"><span>Appearance</span><select name="theme">
+        <option value="auto" ${s.theme === 'auto' ? 'selected' : ''}>Match phone</option>
+        <option value="light" ${s.theme === 'light' ? 'selected' : ''}>Light</option>
+        <option value="dark" ${s.theme === 'dark' ? 'selected' : ''}>Dark</option></select></label>
+      <button class="btn block" type="submit">Save settings</button>
+    </form>
+    <hr class="sep">
+    <p class="sub">Your budget is stored only on this phone. Export a backup now and then, and keep it somewhere safe.</p>
+    <div class="action-list">
+      <button class="btn secondary" data-act="export">Export backup file</button>
+      <button class="btn secondary" data-act="import">Import a backup file</button>
+      <button class="btn danger" data-act="reset">Erase everything on this phone</button>
+    </div>`);
+}
+
+/* ---------------- actions ---------------- */
+function setOv(k, id, patch) {
+  const m = ensureMonth(k);
+  const ov = { ...(m.ov[id] || {}), ...patch };
+  for (const key of Object.keys(ov)) if (ov[key] === undefined || ov[key] === false) delete ov[key];
+  if (Object.keys(ov).length) m.ov[id] = ov; else delete m.ov[id];
+}
+
+function toast(msg, withUndo = false) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${withUndo ? '<button data-act="undo">Undo</button>' : ''}`;
+  t.hidden = false;
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), withUndo ? 6000 : 2500);
+}
+
+function commit(msg, withUndo) { save(); closeSheet(); render(); if (msg) toast(msg, withUndo); }
+
+function exportFile() {
+  const blob = new Blob([JSON.stringify({ ...S, app: 'pocket-budget', exportedAt: new Date().toISOString() }, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `pocket-budget-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function importFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = 'application/json,.json';
+  inp.onchange = async () => {
+    try {
+      const data = normalise(JSON.parse(await inp.files[0].text()));
+      if (S) snapshot();
+      S = data; ui.month = null; commit(`Imported ${S.items.length} regular payments`, !!undoSnap);
+    } catch (e) { toast('That file couldn\'t be read: ' + e.message); }
+  };
+  inp.click();
+}
+
+let resetArmed = false;
+const handlers = {
+  tab: el => { ui.tab = el.dataset.tab; render(); scrollTo(0, 0); },
+  fresh: () => { S = normalise({ items: [], months: {}, goals: [] }); commit('Fresh budget ready. Add your salary to begin.'); },
+  import: importFile,
+  export: () => { exportFile(); toast('Backup saved to your downloads'); },
+  reset: el => {
+    if (!resetArmed) { resetArmed = true; el.textContent = 'Tap again to erase everything'; return; }
+    resetArmed = false; snapshot(); S = null; localStorage.removeItem(KEY); closeSheet(); render(); toast('Erased', false);
+  },
+  undo,
+  prev: () => { ui.month = addMonths(ui.month, -1); render(); },
+  next: () => { ui.month = addMonths(ui.month, 1); render(); },
+  today: () => { ui.month = currentKey(); render(); },
+  income: incomeSheet,
+  guilt: guiltSheet,
+  'guilt-reset': () => { ensureMonth(ui.month).guilt = null; commit('Guilt-free set from your split'); },
+  line: el => lineSheet(el.dataset.id),
+  'line-reset': el => { setOv(ui.month, el.dataset.id, { amount: undefined }); commit('Back to the usual amount'); },
+  'line-skip': el => {
+    const v = monthView(ui.month); const l = v.lines.find(x => x.id === el.dataset.id);
+    snapshot(); setOv(ui.month, l.id, { skip: !l.skip, paid: undefined });
+    commit(l.skip ? `${l.name} included again` : `${l.name} skipped for ${keyLabel(ui.month)}`, true);
+  },
+  paid: el => {
+    const k = ui.month || currentKey();
+    if (el.dataset.extra) { const x = ensureMonth(k).extras.find(e => e.id === el.dataset.id); x.paid = !x.paid; }
+    else { const cur = getMonth(k)?.ov[el.dataset.id]?.paid; setOv(k, el.dataset.id, { paid: !cur }); }
+    save(); render();
+  },
+  'add-item': () => itemSheet(null),
+  'edit-item': el => itemSheet(el.dataset.id),
+  'delete-item': el => {
+    const it = S.items.find(i => i.id === el.dataset.id);
+    snapshot();
+    S.items = S.items.filter(i => i.id !== it.id);
+    for (const m of Object.values(S.months)) { delete m.ov[it.id]; m.moves = m.moves.filter(mv => mv.from !== it.id); }
+    commit(`${it.name} deleted`, true);
+  },
+  stop: el => {
+    const it = S.items.find(i => i.id === el.dataset.id);
+    snapshot(); it.until = addMonths(ui.month, -1);
+    if (it.until < it.from) it.until = it.from;
+    commit(`${it.name} stops from ${keyLabel(ui.month)}`, true);
+  },
+  move: el => moveSheet(el.dataset.id),
+  'move-del': el => { const m = ensureMonth(ui.month); snapshot(); m.moves = m.moves.filter(mv => mv.id !== el.dataset.id); commit('Move undone, savings restored', true); },
+  'add-extra': () => extraSheet(null),
+  extra: el => extraSheet(el.dataset.id),
+  'extra-del': el => { const m = ensureMonth(ui.month); snapshot(); m.extras = m.extras.filter(x => x.id !== el.dataset.id); commit('One-off removed', true); },
+  'plan-filter': el => { ui.planFilter = el.dataset.f; render(); },
+  'toggle-table': () => { ui.showTable = !ui.showTable; render(); },
+  goal: el => { const g = S.goals.find(x => x.id === el.dataset.id); g.done = !g.done; save(); render(); },
+  'goal-del': el => { snapshot(); S.goals = S.goals.filter(x => x.id !== el.dataset.id); commit('Goal removed', true); },
+  'add-goal': () => openSheet(`<h2>New goal</h2><form data-form="goal"><label class="field"><span>Goal</span><input name="text" required placeholder="e.g. Clear the Barclays card"></label><button class="btn block" type="submit">Add goal</button></form>`),
+};
+
+const forms = {
+  line: (f, fd) => { setOv(ui.month, f.dataset.id, { amount: num(fd.get('amount')) }); commit('Saved for this month'); },
+  item: (f, fd) => {
+    const id = f.dataset.id;
+    const data = { name: fd.get('name').trim(), kind: fd.get('kind'), amount: num(fd.get('amount')), category: fd.get('category'), from: fd.get('from'), until: fd.get('until') || null, note: fd.get('note').trim() || undefined };
+    const bal = String(fd.get('balance')).trim();
+    data.balance = bal === '' ? undefined : round2(parseFloat(bal));
+    if (data.until && data.until < data.from) { toast('The last month is before the start month'); return; }
+    snapshot();
+    if (id) Object.assign(S.items.find(i => i.id === id), data); else S.items.push({ id: uid(), ...data });
+    commit(id ? 'Saved' : `${data.name} added`, true);
+  },
+  income: (f, fd) => {
+    const k = f.dataset.k; const n = +fd.get('count'); const rows = [];
+    for (let i = 0; i < n; i++) { const a = num(fd.get('a' + i)); if (a > 0) rows.push({ id: uid(), name: (fd.get('n' + i) || 'Income').trim(), amount: a }); }
+    ensureMonth(k).income = rows; commit('Income saved');
+  },
+  guilt: (f, fd) => { ensureMonth(ui.month).guilt = num(fd.get('amount')); commit('Saved'); },
+  move: (f, fd) => {
+    const v = monthView(ui.month); const from = fd.get('from'); const amount = num(fd.get('amount'));
+    const l = v.lines.find(x => x.id === from);
+    if (!(amount > 0)) return toast('Enter an amount');
+    if (amount > l.effective) return toast(`Only ${money(l.effective)} is going into ${l.name} this month`);
+    snapshot(); ensureMonth(ui.month).moves.push({ id: uid(), from, to: fd.get('to'), amount, note: fd.get('note').trim() });
+    commit(`${money(amount)} moved from ${l.name}`, true);
+  },
+  extra: (f, fd) => {
+    const m = ensureMonth(ui.month); const data = { name: fd.get('name').trim(), amount: num(fd.get('amount')), pot: fd.get('pot'), category: fd.get('category') };
+    if (f.dataset.id) Object.assign(m.extras.find(x => x.id === f.dataset.id), data); else m.extras.push({ id: uid(), ...data });
+    commit('Saved');
+  },
+  goal: (f, fd) => { S.goals.push({ id: uid(), text: fd.get('text').trim(), done: false }); commit('Goal added'); },
+  settings: (f, fd) => {
+    const split = { expense: +fd.get('se') || 0, guilt: +fd.get('sg') || 0, save: +fd.get('ss') || 0 };
+    if (split.expense + split.guilt + split.save !== 100) return toast(`Your split adds up to ${split.expense + split.guilt + split.save}%, it needs to be 100%`);
+    const payday = Math.min(31, Math.max(1, parseInt(fd.get('payday')) || 24));
+    if (!S) S = normalise({ items: [], months: {}, goals: [] });
+    Object.assign(S.settings, { payday, weekendRule: fd.get('weekendRule'), split, theme: fd.get('theme') });
+    ui.month = null; commit('Settings saved');
+  },
+};
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]');
+  if (el) { e.preventDefault(); handlers[el.dataset.act]?.(el); return; }
+  const tab = e.target.closest('#tabbar button');
+  if (tab) { ui.tab = tab.dataset.tab; if (ui.tab === 'month') ui.month = ui.month || currentKey(); render(); scrollTo(0, 0); return; }
+  const col = e.target.closest('[data-col]');
+  if (col) { ui.insightsSel = +col.dataset.col; render(); }
+});
+document.addEventListener('submit', e => {
+  const f = e.target.closest('form[data-form]'); if (!f) return;
+  e.preventDefault(); forms[f.dataset.form]?.(f, new FormData(f));
+});
+$('#scrim').addEventListener('click', closeSheet);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#sheet').hidden) closeSheet(); });
+$('#settingsBtn').addEventListener('click', settingsSheet);
+
+/* tooltips: hover on desktop, tap/press on touch */
+const tip = $('#tooltip');
+function showTip(el, x, y) {
+  tip.innerHTML = el.dataset.tip; tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(innerWidth - r.width - 8, x - r.width / 2)) + 'px';
+  tip.style.top = Math.max(8, y - r.height - 14) + 'px';
+}
+document.addEventListener('pointerover', e => { const el = e.target.closest('[data-tip]'); if (el) showTip(el, e.clientX, e.clientY); });
+document.addEventListener('pointermove', e => { const el = e.target.closest('[data-tip]'); if (el) showTip(el, e.clientX, e.clientY); else tip.hidden = true; });
+document.addEventListener('pointerdown', e => { const el = e.target.closest('[data-tip]'); if (el) showTip(el, e.clientX, e.clientY); else tip.hidden = true; });
+document.addEventListener('focusin', e => { const el = e.target.closest('[data-tip]'); if (el) { const r = el.getBoundingClientRect(); showTip(el, r.left + r.width / 2, r.top); } });
+addEventListener('scroll', () => (tip.hidden = true), { passive: true });
+
+/* offline + install */
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+navigator.storage?.persist?.();
+
+// exposed for tests
+window.__budget = { monthView, currentKey, cycleRange, get state() { return S; } };
+render();
