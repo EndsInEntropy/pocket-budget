@@ -17,7 +17,7 @@ function normalise(d) {
   if (!d || typeof d !== 'object' || !Array.isArray(d.items) || typeof d.months !== 'object') throw new Error('Not a Pocket Budget file');
   d.settings = { ...DEFAULT_SETTINGS, ...(d.settings || {}), split: { ...DEFAULT_SETTINGS.split, ...(d.settings?.split || {}) } };
   d.goals = (d.goals || []).map(g => typeof g === 'string' ? { id: uid(), text: g, done: false } : g);
-  for (const m of Object.values(d.months)) { m.income ??= []; m.ov ??= {}; m.extras ??= []; m.moves ??= []; if (m.guilt === undefined) m.guilt = null; }
+  for (const m of Object.values(d.months)) { m.income ??= []; m.ov ??= {}; m.extras ??= []; m.moves ??= []; m.overpays ??= []; if (m.guilt === undefined) m.guilt = null; }
   d.events = Array.isArray(d.events) ? d.events : [];
   for (const it of d.items) it.pauses = Array.isArray(it.pauses) ? it.pauses : [];
   d.flags ??= {};
@@ -121,7 +121,7 @@ const round2 = v => Math.round(v * 100) / 100;
 const activeIn = (it, k) => it.from <= k && (!it.until || k <= it.until);
 const pauseAt = (it, k) => (it.pauses || []).find(p => p.from <= k && (!p.until || k <= p.until));
 const getMonth = k => S.months[k];
-function ensureMonth(k) { return S.months[k] ??= { income: [], ov: {}, extras: [], moves: [], guilt: null }; }
+function ensureMonth(k) { const m = S.months[k] ??= { income: [], ov: {}, extras: [], moves: [], guilt: null }; m.overpays ??= []; return m; }
 
 function lastIncomeBefore(k) {
   const keys = Object.keys(S.months).filter(x => x < k && S.months[x].income.length).sort();
@@ -139,11 +139,20 @@ const isTax = it => it.kind === 'debt' && it.debtType === 'tax';
 const isAgreement = it => it.kind === 'debt' && (it.debtType === 'lease' || it.debtType === 'pcp' || it.debtType === 'loan') && !!it.until;
 // Debts still running that you can spend on (cards), not fixed agreements.
 const cards = () => S.items.filter(i => i.kind === 'debt' && !isAgreement(i) && !['lease', 'pcp', 'tax'].includes(i.debtType) && (!i.until || i.until >= currentKey()));
+/** One-off overpayments on a debt in month k (Budget tab → Overpay a debt). */
+const overpaysAt = (id, k) => (S.months[k]?.overpays || []).filter(o => o.debtId === id);
+const overpaid = (id, k) => round2(overpaysAt(id, k).reduce((s, o) => s + (+o.amount || 0), 0));
+const overpayInstead = (id, k) => overpaysAt(id, k).some(o => o.mode === 'instead');
+const canOverpay = it => it.kind === 'debt' && !['lease', 'pcp'].includes(it.debtType);
+const OP_SOURCES = { float: 'Float', floatpot: 'Float pot', guilt: 'Guilt-free' };
+const opSourceName = x => OP_SOURCES[x] || `${potName(x)} balance`;
 /** Payments left on a fixed agreement after month k (k's own payment already made), plus any final payment. */
 function agreementLeft(it, k) {
   if (!it.until || k >= it.until) return 0;
   const n = (parseKey(it.until).y - parseKey(k).y) * 12 + parseKey(it.until).m - parseKey(k).m;
-  return round2(n * (+it.amount || 0) + (+it.balloon || 0));
+  let extra = 0;
+  for (const [mk, m] of Object.entries(S.months)) if (mk <= k && mk >= it.from) extra += (m.overpays || []).filter(o => o.debtId === it.id).reduce((s, o) => s + (+o.amount || 0) - (o.mode === 'instead' ? +it.amount || 0 : 0), 0);
+  return round2(Math.max(0, n * (+it.amount || 0) + (+it.balloon || 0) - extra));
 }
 /** What's owed on a debt right now: entered balance for cards, payments left (this month included) for agreements. */
 const debtNow = it => isTax(it) ? taxLeft(it, addMonths(currentKey(), -1)) : isAgreement(it) ? agreementLeft(it, addMonths(currentKey(), -1)) : (+it.balance || 0);
@@ -160,9 +169,10 @@ function taxSchedule(it) {
     const ov = S.months[k]?.ov[it.id] || {};
     const monthsLeft = (parseKey(it.until).y - parseKey(k).y) * 12 + parseKey(it.until).m - parseKey(k).m + 1;
     const auto = Math.ceil(left / monthsLeft * 100) / 100;
-    const pay = (ov.skip || pauseAt(it, k)) ? 0 : round2(Math.min(left, ov.amount ?? auto));
+    const regular = (ov.skip || pauseAt(it, k) || overpayInstead(it.id, k)) ? 0 : round2(Math.min(left, ov.amount ?? auto));
+    const pay = round2(Math.min(left, regular + overpaid(it.id, k)));
     left = round2(Math.max(0, left - pay));
-    out[k] = { pay, auto, left };
+    out[k] = { pay, regular, auto, left };
   }
   return out;
 }
@@ -188,7 +198,7 @@ function cardForecast(cardId, months = 24) {
   for (let i = 0; i < months; i++) {
     const k = addMonths(cur, i);
     const spend = S.events.filter(e => e.pay === 'card' && e.cardId === cardId && e.month === k).reduce((s, e) => s + (+e.amount || 0), 0);
-    const pay = monthView(k).lines.find(l => l.id === cardId)?.effective || 0;
+    const pay = (monthView(k).lines.find(l => l.id === cardId)?.effective || 0) + overpaid(cardId, k);
     bal = round2(Math.max(0, bal + spend - pay));
     out.push({ k, spend, pay, bal });
   }
@@ -233,13 +243,13 @@ const fpSettings = () => S.settings.floatPot || { start: 0, since: currentKey() 
 function floatPotRolled() {
   const { start, since } = fpSettings();
   let bal = +start || 0;
-  for (let k = since; k < currentKey(); k = addMonths(k, 1)) { const v = monthView(k); if (v.incomeActual > 0) bal += v.float - (v.fpDraw || 0); }
+  for (let k = since; k < currentKey(); k = addMonths(k, 1)) { const v = monthView(k); if (v.incomeActual > 0) bal += v.float - (v.fpDraw || 0); bal -= v.fpOver || 0; }
   return round2(bal);
 }
 /** What's in the pot and not yet promised: rolled balance less draws in this and future months. */
 function floatPotFree() {
   const cur = currentKey();
-  const later = Object.entries(S.months).filter(([k]) => k >= cur).reduce((s, [, m]) => s + m.moves.filter(x => x.from === FP).reduce((a, x) => a + x.amount, 0), 0);
+  const later = Object.entries(S.months).filter(([k]) => k >= cur).reduce((s, [, m]) => s + m.moves.filter(x => x.from === FP).reduce((a, x) => a + x.amount, 0) + (m.overpays || []).filter(x => x.from === FP).reduce((a, x) => a + +x.amount, 0), 0);
   return round2(floatPotRolled() - later);
 }
 
@@ -257,7 +267,7 @@ function monthView(k) {
     if (it.kind !== 'debt' || !it.payFrom || !activeIn(it, k) || pauseAt(it, k)) continue;
     const ov = m.ov[it.id] || {};
     const sch = isTax(it) && it.until ? taxSchedule(it)[k] : null;
-    const amt = ov.skip ? 0 : sch ? sch.pay : (ov.amount ?? it.amount);
+    const amt = (ov.skip || overpayInstead(it.id, k)) ? 0 : sch ? sch.regular : (ov.amount ?? it.amount);
     const pot = S.items.find(i => i.id === it.payFrom);
     if (!(amt > 0) || !pot || !activeIn(pot, k) || pauseAt(pot, k)) continue;
     // Only what the pot actually gets that month can be used; any rest comes from the budget.
@@ -275,8 +285,9 @@ function monthView(k) {
     const planned = sched ? (ov.amount ?? sched.auto) : (ov.amount ?? it.amount);
     const paused = !!pauseAt(it, k);
     const moved = out[it.id] || 0, added = into[it.id] || 0;
-    const effective = sched ? sched.pay : (ov.skip || paused) ? 0 : Math.max(0, round2(planned - moved + added));
-    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base, planned, moved, added, effective, paused, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== base, pot: potOf(it.kind) };
+    const instead = it.kind === 'debt' && overpayInstead(it.id, k);
+    const effective = sched ? sched.regular : (ov.skip || paused || instead) ? 0 : Math.max(0, round2(planned - moved + added));
+    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base, planned, moved, added, effective, paused, instead, overpay: it.kind === 'debt' ? overpaid(it.id, k) : 0, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== base, pot: potOf(it.kind) };
   });
   const extras = m.extras.map(x => ({ ...x, extra: true, effective: +x.amount || 0, kind: x.pot === 'save' ? 'saving' : 'expense', paid: !!x.paid }));
   const events = S.events.filter(e => e.month === k);
@@ -295,19 +306,25 @@ function monthView(k) {
   // Moves out of a pot into guilt-free top the guilt pot up; float moves change the float directly.
   const guiltFromMoves = into.guilt || 0;
   const big = sum(eventLines);
+  // Overpayments: from the float (adds to what goes out), guilt-free (uses it up), the float pot or a pot's balance (outside this month's pay).
+  const overpays = (m.overpays || []).map(o => ({ ...o, name: S.items.find(i => i.id === o.debtId)?.name || 'Debt' }));
+  const opBy = src => round2(overpays.filter(o => o.from === src).reduce((s, o) => s + (+o.amount || 0), 0));
+  const opFloat = opBy('float'), opGuilt = opBy('guilt'), fpOver = opBy(FP);
+  const guiltUses = [...eventLines.map(l => ({ name: l.name, amount: l.effective })), ...overpays.filter(o => o.from === 'guilt').map(o => ({ name: `${o.name} overpayment`, amount: +o.amount }))];
+  const guiltSpent = round2(big + opGuilt);
   const planned = {
     expense: sum([...lines.filter(l => l.pot === 'expense'), ...extras.filter(x => x.pot === 'expense')]),
     save: sum([...lines.filter(l => l.pot === 'save'), ...extras.filter(x => x.pot === 'save')]),
     // Plans paid from the month come out of guilt-free; only spending beyond it reduces the float.
-    guilt: round2(Math.max(guiltBase + guiltFromMoves, big)),
+    guilt: round2(Math.max(guiltBase + guiltFromMoves, guiltSpent)),
   };
-  const guiltLeft = round2(guiltBase + guiltFromMoves - big);
+  const guiltLeft = round2(guiltBase + guiltFromMoves - guiltSpent);
   // Money taken from savings to the float is already out of "save"; money from float into a pot is already in "save".
-  const outTotal = round2(planned.expense + planned.save + planned.guilt);
+  const outTotal = round2(planned.expense + planned.save + planned.guilt + opFloat);
   const float = round2(income - outTotal + fpDraw);
   const all = [...lines, ...extras].filter(l => !l.skip && !l.paused && l.effective > 0);
   const paidCount = all.filter(l => l.paid).length;
-  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, fpDraw, guiltBase, guiltLeft, moves: [...m.moves, ...autoMoves], paidCount, totalCount: all.length, exists: !!getMonth(k) };
+  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, fpDraw, fpOver, overpays, opFloat, guiltUses, guiltBase, guiltLeft, moves: [...m.moves, ...autoMoves], paidCount, totalCount: all.length, exists: !!getMonth(k) };
 }
 
 function byCategory(v) {
@@ -524,6 +541,8 @@ function lineRow(l, { noCat = false } = {}) {
   if (l.moved) meta.push(`<span class="tag warn">${money(l.moved)} moved out</span>`);
   if (l.added) meta.push(`<span class="tag good">+${money(l.added)} moved in</span>`);
   if (!l.extra && l.it.until) meta.push(`<span class="tag">Ends after ${keyShort(l.it.until)}</span>`);
+  if (l.instead) meta.push('<span class="tag">Overpayment instead this month</span>');
+  else if (l.overpay) meta.push(`<span class="tag good">+${money(l.overpay)} overpayment</span>`);
   if (l.kind === 'debt' && l.it.payFrom) meta.push(`<span class="tag good">From ${esc(potName(l.it.payFrom))}</span>`);
   if (l.kind === 'debt' && ui.month && ui.month >= currentKey() && (l.it.balance != null || S.events.some(e => e.cardId === l.id))) {
     const at = cardForecast(l.id, 36).find(x => x.k === ui.month);
@@ -581,14 +600,15 @@ function monthTab() {
   ${section('Income', money(v.income), incomeRows || '', '')}
   ${v.events.length ? section('Planned for this month', money(v.events.reduce((s, e) => s + +e.amount, 0)), v.events.map(eventRow).join('')) : ''}
   ${section('Expenses', tot(exp), grouped(exp, l => l.effective, l => lineRow(l, { noCat: true })))}
-  ${debts.length ? section('Debt payments', tot(debts), debts.map(lineRow).join('')) : ''}
+  ${debts.length || v.overpays.length ? section('Debt payments', tot(debts), debts.map(l => lineRow(l)).join('') + v.overpays.map(o => `<button class="item" data-act="overpay" data-id="${o.id}"><span class="dot" style="background:var(--good)"></span><span class="main"><span class="title">${esc(o.name)} overpayment</span><span class="meta"><span>From ${esc(opSourceName(o.from))}</span><span class="tag">${o.mode === 'instead' ? 'Instead of the usual payment' : 'On top of the usual payment'}</span></span></span><span class="amt">${money(o.amount)}</span></button>`).join('')) : ''}
   ${section('Savings', tot(savings), savings.map(lineRow).join(''))}
   ${moves ? section('Redistributed', '', moves) : ''}
-  ${section('Guilt-free', money(v.planned.guilt), `<button class="item" data-act="guilt"><span class="dot" style="background:var(--pot-guilt)"></span><span class="main"><span class="title">Guilt-free spending</span><span class="meta">${v.big ? `<span>${money0(v.big)} on ${esc(v.eventLines.map(l => l.name).join(', '))}</span>${v.guiltLeft >= 0 ? `<span>${money(v.guiltLeft)} left</span>` : `<span class="status bad">▼ ${money0(-v.guiltLeft)} over, taken from float</span>`}` : `Allowance ${money(v.allowance.guilt)}${v.m.guilt == null ? ' · set from your split' : ''}`}</span></span><span class="amt">${money(v.planned.guilt)}</span></button>`)}
+  ${section('Guilt-free', money(v.planned.guilt), `<button class="item" data-act="guilt"><span class="dot" style="background:var(--pot-guilt)"></span><span class="main"><span class="title">Guilt-free spending</span><span class="meta">${v.guiltUses.length ? `<span>${money0(v.guiltUses.reduce((s, u) => s + u.amount, 0))} on ${esc(v.guiltUses.map(u => u.name).join(', '))}</span>${v.guiltLeft >= 0 ? `<span>${money(v.guiltLeft)} left</span>` : `<span class="status bad">▼ ${money0(-v.guiltLeft)} over, taken from float</span>`}` : `Allowance ${money(v.allowance.guilt)}${v.m.guilt == null ? ' · set from your split' : ''}`}</span></span><span class="amt">${money(v.planned.guilt)}</span></button>`)}
   <div class="btn-row" style="margin-top:16px">
     <button class="btn secondary" data-act="add-extra">+ One-off</button>
     <button class="btn secondary" data-act="move">Move money</button>
   </div>
+  ${S.items.some(i => canOverpay(i) && activeIn(i, k)) ? `<button class="btn ghost" data-act="overpay" style="margin-top:6px">Overpay a debt</button>` : ''}
   <button class="btn ghost" data-act="add-event" data-month="${k}" style="margin-top:6px">+ Plan a big expense or holiday in ${keyLabel(k).split(' ')[0]}</button>
   <button class="fab" data-act="add-item" aria-label="Add a regular payment">+</button>`;
 }
@@ -775,6 +795,7 @@ function monthReasons(v, typical) {
   const r = [];
   for (const e of v.events) r.push({ text: `${e.name}${e.pay === 'pot' ? ` (from ${potName(e.potId)})` : e.pay === 'card' ? ` (on ${cardName(e.cardId)}, not in budget)` : ' (from guilt-free)'}`, amount: 0, ev: e });
   for (const x of v.extras) r.push({ text: `${x.name} (one-off)`, amount: x.amount });
+  for (const o of v.overpays) r.push({ text: `${o.name} overpayment (from ${opSourceName(o.from)})`, amount: o.from === 'float' ? +o.amount : 0 });
   for (const l of v.lines) {
     if (l.overridden && !l.skip && !l.paused) r.push({ text: l.kind === 'saving' ? `Saving ${money0(l.planned)} into ${l.name}` : `${l.name} changed to ${money0(l.planned)}`, amount: l.planned - l.base });
     if (l.paused && l.base) r.push({ text: `${l.name} paused`, amount: -l.base });
@@ -1077,6 +1098,36 @@ function moveSheet(potId) {
     </form>`);
 }
 
+function overpaySheet(id) {
+  const k = ui.month, v = monthView(k);
+  const o = id ? (S.months[k]?.overpays || []).find(x => x.id === id) : null;
+  const debts = S.items.filter(i => canOverpay(i) && (activeIn(i, k) || i.id === o?.debtId));
+  if (!debts.length) return toast('No debts to overpay this month');
+  const own = o ? +o.amount : 0;
+  const pots = savingPots().filter(p => p.balance > 0 || p.id === o?.from);
+  const opt = (val, label, sel) => `<option value="${val}" ${val === sel ? 'selected' : ''}>${esc(label)}</option>`;
+  const from = o?.from || 'guilt';
+  openSheet(`<h2>${o ? 'Overpayment' : 'Overpay a debt'}</h2>
+    <p class="sub">A one-off payment in ${keyLabel(k)}. The debt's balance and payoff date update from this month.</p>
+    <form data-form="overpay" data-id="${id || ''}">
+      <label class="field"><span>Debt</span><select name="debtId">${debts.map(d => opt(d.id, `${d.name}${debtNow(d) ? ` (${money0(debtNow(d))} owed)` : ''}`, o?.debtId)).join('')}</select></label>
+      ${moneyField('amount', 'How much', o?.amount ?? '', 'required')}
+      <label class="field"><span>Pay it from</span><select name="from">
+        ${opt('guilt', `Guilt-free (${money(Math.max(0, v.guiltLeft + (from === 'guilt' ? own : 0)))} left)`, from)}
+        ${opt(FP, `Float pot (${money(floatPotFree() + (from === FP ? own : 0))} free)`, from)}
+        ${opt('float', `This month's float (${money(v.float + (from === 'float' ? own : 0))} spare)`, from)}
+        ${pots.length ? `<optgroup label="Savings pot balance">${pots.map(p => opt(p.id, `${p.name} (${money0(+p.balance + (from === p.id ? own : 0))})`, from)).join('')}</optgroup>` : ''}
+      </select></label>
+      <div class="seg-choice" role="radiogroup" aria-label="With the usual payment">
+        <label class="toggle" style="margin:0"><input type="radio" name="mode" value="extra" ${o?.mode !== 'instead' ? 'checked' : ''}><span><b>On top</b><br><span class="muted small">Usual payment still goes out</span></span></label>
+        <label class="toggle" style="margin:0"><input type="radio" name="mode" value="instead" ${o?.mode === 'instead' ? 'checked' : ''}><span><b>Instead</b><br><span class="muted small">Skip the usual payment</span></span></label>
+      </div>
+      <p class="small muted">Taking it from a savings pot lowers that pot's balance by the same amount.</p>
+      <button class="btn block" type="submit">${o ? 'Save' : 'Add overpayment'}</button>
+      ${o ? '<button class="btn ghost block" type="button" data-act="overpay-del" data-id="' + o.id + '">Remove overpayment</button>' : ''}
+    </form>`);
+}
+
 function extraSheet(id) {
   const m = ensureMonth(ui.month);
   const x = id ? m.extras.find(e => e.id === id) : { name: '', amount: '', pot: 'expense', category: 'Other' };
@@ -1251,6 +1302,12 @@ const handlers = {
   },
   move: el => moveSheet(el.dataset.id),
   'move-del': el => { const m = ensureMonth(ui.month); snapshot(); m.moves = m.moves.filter(mv => mv.id !== el.dataset.id); commit('Move undone, savings restored', true); },
+  overpay: el => overpaySheet(el.dataset.id),
+  'overpay-del': el => {
+    const m = ensureMonth(ui.month); const o = m.overpays.find(x => x.id === el.dataset.id); if (!o) return;
+    snapshot(); const pot = S.items.find(i => i.id === o.from); if (pot && pot.balance != null) pot.balance = round2(+pot.balance + +o.amount);
+    m.overpays = m.overpays.filter(x => x.id !== o.id); commit('Overpayment removed', true);
+  },
   'add-extra': () => extraSheet(null),
   extra: el => extraSheet(el.dataset.id),
   'extra-del': el => { const m = ensureMonth(ui.month); snapshot(); m.extras = m.extras.filter(x => x.id !== el.dataset.id); commit('One-off removed', true); },
@@ -1303,6 +1360,22 @@ const forms = {
     }
     snapshot(); ensureMonth(ui.month).moves.push({ id: uid(), from, to, amount, note: fd.get('note').trim() });
     commit(`${money(amount)} moved from ${moveLabel(from)} to ${moveLabel(to)}`, true);
+  },
+  overpay: (f, fd) => {
+    const m = ensureMonth(ui.month); const old = f.dataset.id ? m.overpays.find(x => x.id === f.dataset.id) : null;
+    const data = { debtId: fd.get('debtId'), amount: num(fd.get('amount')), from: fd.get('from'), mode: fd.get('mode') || 'extra' };
+    if (!(data.amount > 0)) return toast('Enter an amount');
+    const own = src => (old && old.from === src ? +old.amount : 0);
+    const v = monthView(ui.month);
+    if (data.from === FP && data.amount > floatPotFree() + own(FP)) return toast(`Only ${money(floatPotFree() + own(FP))} is free in your float pot`);
+    const pot = S.items.find(i => i.id === data.from);
+    if (pot && data.amount > +pot.balance + own(pot.id)) return toast(`${pot.name} only has ${money(+pot.balance + own(pot.id))}`);
+    snapshot();
+    if (old) { const op = S.items.find(i => i.id === old.from); if (op && op.balance != null) op.balance = round2(+op.balance + +old.amount); Object.assign(old, data); }
+    else m.overpays.push({ id: uid(), ...data });
+    if (pot) pot.balance = round2(+pot.balance - data.amount);
+    const warn = data.from === 'guilt' && data.amount > v.guiltLeft + own('guilt') ? `, ${money0(data.amount - v.guiltLeft - own('guilt'))} more than your guilt-free so it comes from the float` : '';
+    commit(`${money(data.amount)} overpayment added${warn}`, true);
   },
   extra: (f, fd) => {
     const m = ensureMonth(ui.month); const data = { name: fd.get('name').trim(), amount: num(fd.get('amount')), pot: fd.get('pot'), category: fd.get('category') };
@@ -1424,7 +1497,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '20 (20 Dec 2026)';
+const APP_VERSION = '21 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
