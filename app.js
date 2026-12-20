@@ -503,34 +503,41 @@ function insightsView() {
   // End on this pay cycle, or on a later one you've already entered a salary for (budgeting ahead).
   const latestPaid = Object.keys(S.months).filter(k => S.months[k].income.some(i => +i.amount > 0)).sort().at(-1);
   const cur = latestPaid && latestPaid > currentKey() ? latestPaid : currentKey();
-  const keys = Array.from({ length: 12 }, (_, i) => addMonths(cur, i - 11));
-  const views = keys.map(monthView);
-  const sel = ui.insightsSel >= 0 ? ui.insightsSel : 11;
-  const sv = views[sel];
+  // Calendar year, Jan to Dec. Defaults to the year of the latest pay cycle; months after it stay empty.
+  const year = ui.insightsYear ?? parseKey(cur).y;
+  const keys = Array.from({ length: 12 }, (_, i) => mkKey(year, i));
+  const views = keys.map(k => (k <= cur ? monthView(k) : null));
+  const lastIdx = Math.max(0, views.map(v => !!v).lastIndexOf(true));
+  const sel = ui.insightsSel >= 0 && views[ui.insightsSel] ? ui.insightsSel : lastIdx;
+  const sv = views[sel] || monthView(keys[sel]);
+  const val = f => views.map(v => (v ? f(v) : 0));
   const series = [
-    { name: 'Expenses', color: 'var(--pot-expense)', values: views.map(v => v.planned.expense) },
-    { name: 'Guilt-free', color: 'var(--pot-guilt)', values: views.map(v => v.planned.guilt) },
-    { name: 'Savings', color: 'var(--pot-save)', values: views.map(v => v.planned.save) },
+    { name: 'Expenses', color: 'var(--pot-expense)', values: val(v => v.planned.expense) },
+    { name: 'Guilt-free', color: 'var(--pot-guilt)', values: val(v => v.planned.guilt) },
+    { name: 'Savings', color: 'var(--pot-save)', values: val(v => v.planned.save) },
   ];
-  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null), dashed: views.map(v => v.projected) };
-  const withIncome = views.filter(v => v.incomeActual > 0);
+  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => (v && v.income) || null), dashed: views.map(v => !!v && v.projected) };
+  const shown = views.filter(Boolean);
+  const years = [...new Set([...Object.keys(S.months).map(k => parseKey(k).y), parseKey(cur).y])].sort();
+  const withIncome = shown.filter(v => v.incomeActual > 0);
   const avgOut = withIncome.length ? withIncome.reduce((s, v) => s + v.out, 0) / withIncome.length : 0;
-  const saved = views.reduce((s, v) => s + v.planned.save, 0);
+  const saved = shown.reduce((s, v) => s + v.planned.save, 0);
   const debts = S.items.filter(i => i.kind === 'debt' && (i.balance || 0) > 0);
   const debtTotal = debts.reduce((s, d) => s + d.balance, 0);
   const savingsBal = S.items.filter(i => i.kind === 'saving' && i.balance > 0);
-  const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Exp.</th><th>G-free</th><th>Save</th><th>Float</th></tr></thead><tbody>${views.map(v => `<tr><td>${keyShort(v.k)}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.planned.expense)}</td><td class="num">${money0(v.planned.guilt)}</td><td class="num">${money0(v.planned.save)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table>`;
+  const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Exp.</th><th>G-free</th><th>Save</th><th>Float</th></tr></thead><tbody>${shown.map(v => `<tr><td>${keyShort(v.k)}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.planned.expense)}</td><td class="num">${money0(v.planned.guilt)}</td><td class="num">${money0(v.planned.save)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table>`;
   const cats = byCategory(sv);
-  return `<div class="cycle-head"><div><h1>Insights</h1><div class="dates">Last 12 pay cycles</div></div></div>
+  return `<div class="cycle-head"><div><h1>Insights</h1><div class="dates">January to December ${year}</div></div>
+    <div class="pager"><button data-act="ins-year" data-y="${year - 1}" aria-label="Previous year" ${years[0] >= year ? 'disabled style="opacity:.3"' : ''}>‹</button><button data-act="ins-year" data-y="${year + 1}" aria-label="Next year" ${year >= parseKey(cur).y ? 'disabled style="opacity:.3"' : ''}>›</button></div></div>
   <div class="stat-grid" style="margin:12px 0">
     <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with salary entered</div></div>
-    <div class="stat"><div class="l">Saved in 12 months</div><div class="v">${money0(saved)}</div><div class="d">planned into savings</div></div>
+    <div class="stat"><div class="l">Saved in ${year}</div><div class="v">${money0(saved)}</div><div class="d">planned into savings</div></div>
     <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">${debts.length} balance${debts.length === 1 ? '' : 's'}</div></div>
     <div class="stat"><div class="l">Savings held</div><div class="v">${money0(savingsBal.reduce((s, i) => s + i.balance, 0))}</div><div class="d">balances you've entered</div></div>
   </div>
   <div class="card">
     <div class="row-between"><h2>Month by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
-    <p class="sub">What went where each pay cycle. Tap a month for its detail.</p>
+    <p class="sub">What went where each month of ${year}. Tap a month for its detail.</p>
     ${ui.showTable ? table : stackedColumns({ labels: keys.map(keyShort), series, line, selected: sel })}
     <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key line" style="background:var(--ink)"></i>Income</span></div>
   </div>
@@ -1003,6 +1010,7 @@ const handlers = {
     const e = S.events.find(x => x.id === el.dataset.id); if (!e) return;
     eventSheet(e.id, null, { fundNow: true });
   },
+  'ins-year': el => { ui.insightsYear = +el.dataset.y; ui.insightsSel = -1; render(); },
   'debt-view': el => { ui.debtView = el.dataset.v; render(); },
   'goto-month': el => { ui.tab = 'month'; ui.month = el.dataset.k; render(); scrollTo(0, 0); },
   'line-skip': el => {
@@ -1190,7 +1198,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '11 (20 Dec 2026)';
+const APP_VERSION = '12 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.

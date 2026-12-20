@@ -1,5 +1,5 @@
 // Offline cache for the app shell. Budget data lives in localStorage, never here.
-const CACHE = 'pocket-budget-v11';
+const CACHE = 'pocket-budget-v12';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'charts.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))));
