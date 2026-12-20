@@ -46,7 +46,16 @@ function normalise(d) {
     }
     d.flags.planPotsEnd2 = true;
   }
-  d.version = 4;
+  // v5: ISAs count as long-term savings; car lease and PCP are tracked as debts.
+  if (!d.flags.v5) {
+    for (const it of d.items) {
+      if (it.kind === 'saving' && /\bj?isa\b/i.test(it.name)) it.longTerm = true;
+      if (it.kind === 'expense' && /\bpcp\b/i.test(it.name)) { it.kind = 'debt'; it.debtType = 'pcp'; }
+      else if (it.kind === 'expense' && /\blease\b/i.test(it.name)) { it.kind = 'debt'; it.debtType = 'lease'; }
+    }
+    d.flags.v5 = true;
+  }
+  d.version = 5;
   return d;
 }
 // currentKey() needs S.settings; during load S isn't set yet.
@@ -119,8 +128,18 @@ function notionalIncome() {
   return round2(last.reduce((s, i) => s + (+i.amount || 0), 0));
 }
 const savingPots = () => S.items.filter(i => i.kind === 'saving');
-// Debts still running (an ended card isn't offered for new spending).
-const cards = () => S.items.filter(i => i.kind === 'debt' && (!i.until || i.until >= currentKey()));
+const DEBT_TYPES = { card: 'Credit card', loan: 'Loan', lease: 'Personal lease', pcp: 'PCP finance' };
+const isAgreement = it => it.kind === 'debt' && (it.debtType === 'lease' || it.debtType === 'pcp' || it.debtType === 'loan') && !!it.until;
+// Debts still running that you can spend on (cards), not fixed agreements.
+const cards = () => S.items.filter(i => i.kind === 'debt' && !isAgreement(i) && i.debtType !== 'lease' && i.debtType !== 'pcp' && (!i.until || i.until >= currentKey()));
+/** Payments left on a fixed agreement after month k (k's own payment already made), plus any final payment. */
+function agreementLeft(it, k) {
+  if (!it.until || k >= it.until) return 0;
+  const n = (parseKey(it.until).y - parseKey(k).y) * 12 + parseKey(it.until).m - parseKey(k).m;
+  return round2(n * (+it.amount || 0) + (+it.balloon || 0));
+}
+/** What's owed on a debt right now: entered balance for cards, payments left (this month included) for agreements. */
+const debtNow = it => isAgreement(it) ? agreementLeft(it, addMonths(currentKey(), -1)) : (+it.balance || 0);
 
 /**
  * Forecast a card's balance at the end of each month from now: today's balance, plus
@@ -129,6 +148,7 @@ const cards = () => S.items.filter(i => i.kind === 'debt' && (!i.until || i.unti
 function cardForecast(cardId, months = 24) {
   const card = S.items.find(i => i.id === cardId);
   const cur = currentKey();
+  if (card && isAgreement(card)) return Array.from({ length: months }, (_, i) => { const k = addMonths(cur, i); return { k, spend: 0, pay: k <= card.until ? card.amount : 0, bal: agreementLeft(card, k) }; });
   let bal = +(card?.balance) || 0;
   const out = [];
   for (let i = 0; i < months; i++) {
@@ -142,6 +162,8 @@ function cardForecast(cardId, months = 24) {
 }
 /** Month a card clears at the current payments after its last planned spend, or null if not within 10 years. */
 function cardClears(cardId, fc) {
+  const ag = S.items.find(i => i.id === cardId);
+  if (ag && isAgreement(ag)) return ag.until;
   const lastSpend = S.events.filter(e => e.pay === 'card' && e.cardId === cardId).map(e => e.month).sort().at(-1) || currentKey();
   const hit = fc.find(x => x.k >= lastSpend && x.bal <= 0);
   if (hit) return hit.k;
@@ -522,8 +544,13 @@ function insightsView() {
   const withIncome = shown.filter(v => v.incomeActual > 0);
   const avgOut = withIncome.length ? withIncome.reduce((s, v) => s + v.out, 0) / withIncome.length : 0;
   const saved = shown.reduce((s, v) => s + v.planned.save, 0);
-  const debts = S.items.filter(i => i.kind === 'debt' && (i.balance || 0) > 0);
-  const debtTotal = debts.reduce((s, d) => s + d.balance, 0);
+  const debts = S.items.filter(i => i.kind === 'debt' && debtNow(i) > 0);
+  const debtTotal = debts.reduce((s, d) => s + debtNow(d), 0);
+  // Long-term savings (ISAs etc.): what went in during the months shown, and balances entered.
+  const lt = S.items.filter(i => i.kind === 'saving' && i.longTerm);
+  const ltIn = lt.map(i => ({ i, v: shown.reduce((s, v) => s + (v.lines.find(l => l.id === i.id)?.effective || 0), 0) })).filter(x => x.v > 0);
+  const ltTotal = ltIn.reduce((s, x) => s + x.v, 0);
+  const ltBal = lt.reduce((s, i) => s + (+i.balance || 0), 0);
   const savingsBal = S.items.filter(i => i.kind === 'saving' && i.balance > 0);
   const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Exp.</th><th>G-free</th><th>Save</th><th>Float</th></tr></thead><tbody>${shown.map(v => `<tr><td>${keyShort(v.k)}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.planned.expense)}</td><td class="num">${money0(v.planned.guilt)}</td><td class="num">${money0(v.planned.save)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table>`;
   const cats = byCategory(sv);
@@ -531,9 +558,9 @@ function insightsView() {
     <div class="pager"><button data-act="ins-year" data-y="${year - 1}" aria-label="Previous year" ${years[0] >= year ? 'disabled style="opacity:.3"' : ''}>‹</button><button data-act="ins-year" data-y="${year + 1}" aria-label="Next year" ${year >= parseKey(cur).y ? 'disabled style="opacity:.3"' : ''}>›</button></div></div>
   <div class="stat-grid" style="margin:12px 0">
     <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with salary entered</div></div>
-    <div class="stat"><div class="l">Saved in ${year}</div><div class="v">${money0(saved)}</div><div class="d">planned into savings</div></div>
-    <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">${debts.length} balance${debts.length === 1 ? '' : 's'}</div></div>
-    <div class="stat"><div class="l">Savings held</div><div class="v">${money0(savingsBal.reduce((s, i) => s + i.balance, 0))}</div><div class="d">balances you've entered</div></div>
+    <div class="stat"><div class="l">Into ISAs in ${year}</div><div class="v">${money0(ltTotal)}</div><div class="d">${ltIn.length ? ltIn.map(x => `${esc(x.i.name)} ${money0(x.v)}`).join(' · ') : 'Mark pots as long-term in Regulars'}</div></div>
+    <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">cards plus payments left on finance</div></div>
+    <div class="stat"><div class="l">Long-term savings held</div><div class="v">${money0(ltBal)}</div><div class="d">${ltBal ? 'ISA balances you\'ve entered' : 'Add ISA balances in Regulars'}</div></div>
   </div>
   <div class="card">
     <div class="row-between"><h2>Month by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
@@ -693,12 +720,15 @@ function potsFillingCard() {
 }
 
 function cardsAheadCard(keys) {
-  const list = cards().filter(c => (c.balance > 0) || S.events.some(e => e.pay === 'card' && e.cardId === c.id && e.month >= keys[0]));
-  if (!list.length) return '';
+  const list = [...cards().filter(c => (c.balance > 0) || S.events.some(e => e.pay === 'card' && e.cardId === c.id && e.month >= keys[0])),
+    ...S.items.filter(i => isAgreement(i) && i.until >= currentKey())];
+  const missing = S.items.filter(i => i.kind === 'debt' && ['lease', 'pcp', 'loan'].includes(i.debtType) && !i.until);
+  const note = missing.length ? `<p class="small" style="margin:10px 0 0">Add the contract end date for ${missing.map(i => `<button class="btn ghost" style="padding:0;min-height:0;font-size:inherit" data-act="edit-item" data-id="${i.id}">${esc(i.name)}</button>`).join(' and ')} to include ${missing.length === 1 ? 'it' : 'them'}.</p>` : '';
+  if (!list.length) return missing.length ? `<div class="card"><h2>Debts</h2>${note}</div>` : '';
   const view = ui.debtView || 'all';
   const fcs = list.map(c => ({ c, fc: cardForecast(c.id, 12), clears: cardClears(c.id, cardForecast(c.id, 120)) }));
-  const nowTotal = list.reduce((s, c) => s + (+c.balance || 0), 0);
-  const toggle = `<div class="filters" role="group" aria-label="Debt view" style="margin:6px 0 4px">${[['all', 'All debts'], ['each', 'Each card']].map(([k, l]) => `<button data-act="debt-view" data-v="${k}" aria-pressed="${view === k}">${l}</button>`).join('')}</div>`;
+  const nowTotal = list.reduce((s, c) => s + debtNow(c), 0);
+  const toggle = `<div class="filters" role="group" aria-label="Debt view" style="margin:6px 0 4px">${[['all', 'All debts'], ['each', 'Each debt']].map(([k, l]) => `<button data-act="debt-view" data-v="${k}" aria-pressed="${view === k}">${l}</button>`).join('')}</div>`;
   let body;
   if (view === 'all') {
     const total = fcs[0].fc.map((x, i) => ({ k: x.k, bal: round2(fcs.reduce((s, f) => s + f.fc[i].bal, 0)) }));
@@ -707,16 +737,16 @@ function cardsAheadCard(keys) {
     body = `<div class="row-between" style="margin-top:8px"><span class="hero-label">Total owed now</span><span class="num" style="font-size:22px;font-weight:650">${money0(nowTotal)}</span></div>
       <p class="small muted" style="margin:2px 0 6px">Peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${last ? `all clear by ${keyLabel(last)}` : 'not all cleared at current payments'}</p>
       ${lineArea({ labels: total.map(x => keyShort(x.k)), values: total.map(x => x.bal), color: 'var(--debt)', height: 140, tickEvery: 2 })}
-      <div style="margin-top:10px">${fcs.map(({ c, clears }) => `<div class="row-between small" style="padding:7px 0;border-top:1px solid var(--grid)"><span>${esc(c.name)}<br><span class="muted tiny">${c.amount ? money0(c.amount) + '/month' : 'no payment set'}${clears ? ' · clear by ' + keyLabel(clears) : ''}</span></span><span class="num" style="font-weight:600">${c.balance != null ? money0(c.balance) : '<span class="muted">not entered</span>'}</span></div>`).join('')}</div>`;
+      <div style="margin-top:10px">${fcs.map(({ c, clears }) => `<div class="row-between small" style="padding:7px 0;border-top:1px solid var(--grid)"><span>${esc(c.name)}<br><span class="muted tiny">${isAgreement(c) ? DEBT_TYPES[c.debtType] + ' · ' : ''}${c.amount ? money0(c.amount) + '/month' : 'no payment set'}${clears ? (isAgreement(c) ? ' · ends ' : ' · clear by ') + keyLabel(clears) : ''}${c.balloon ? ' · final ' + money0(c.balloon) : ''}</span></span><span class="num" style="font-weight:600">${isAgreement(c) || c.balance != null ? money0(debtNow(c)) : '<span class="muted">not entered</span>'}</span></div>`).join('')}</div>`;
   } else {
     body = fcs.map(({ c, fc, clears }) => {
       const peak = fc.reduce((a2, b2) => (b2.bal > a2.bal ? b2 : a2));
-      return `<div style="margin-top:14px"><div class="row-between"><b>${esc(c.name)}</b><span class="num" style="font-weight:650">${c.balance != null ? 'Now ' + money0(c.balance) : '<span class="muted small">Balance not entered</span>'}</span></div>
+      return `<div style="margin-top:14px"><div class="row-between"><b>${esc(c.name)}</b><span class="num" style="font-weight:650">${isAgreement(c) || c.balance != null ? 'Now ' + money0(debtNow(c)) : '<span class="muted small">Balance not entered</span>'}</span></div>
         <p class="small muted" style="margin:2px 0 6px">${c.amount ? money0(c.amount) + '/month' : 'No payment set'} · peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${clears ? `clear by ${keyLabel(clears)}` : c.amount ? 'won\'t clear within 10 years' : 'set a payment to see when it clears'}</p>
         ${lineArea({ labels: fc.map(x => keyShort(x.k)), values: fc.map(x => x.bal), color: 'var(--debt)', height: 130, tickEvery: 2 })}</div>`;
     }).join('');
   }
-  return `<div class="card"><h2>Debts</h2><p class="sub">Next 12 months from today's balances, planned card spending and your monthly payments. No interest included.</p>${toggle}${body}</div>`;
+  return `<div class="card"><h2>Debts</h2><p class="sub">Next 12 months. Cards use today's balance, planned card spending and your payments (no interest). Leases and PCP use the payments left to the contract end.</p>${toggle}${body}${note}</div>`;
 }
 
 function eventSheet(id, month, { fundNow = false } = {}) {
@@ -800,7 +830,7 @@ function lineSheet(id) {
 function itemSheet(id) {
   const it = id ? S.items.find(i => i.id === id) : { kind: 'expense', category: 'Bills', amount: '', from: ui.tab === 'month' ? ui.month : currentKey(), until: null };
   if (!it) return;
-  const monthOpts = sel => { const c = currentKey(); return Array.from({ length: 30 }, (_, i) => addMonths(c, i - 15)).map(k => `<option value="${k}" ${k === sel ? 'selected' : ''}>${keyLabel(k)}</option>`).join(''); };
+  const monthOpts = sel => { const c = currentKey(); const ks = Array.from({ length: 96 }, (_, i) => addMonths(c, i - 24)); if (sel && !ks.includes(sel)) ks.unshift(sel); return ks.map(k => `<option value="${k}" ${k === sel ? 'selected' : ''}>${keyLabel(k)}</option>`).join(''); };
   openSheet(`<h2>${id ? 'Edit regular payment' : 'New regular payment'}</h2>
     <p class="sub">${id ? 'Changes apply to every month that hasn\'t been changed by hand.' : 'Something that goes out every pay cycle.'}</p>
     <form data-form="item" data-id="${id || ''}">
@@ -808,13 +838,25 @@ function itemSheet(id) {
       <label class="field"><span>Type</span><select name="kind">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${k === it.kind ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       ${moneyField('amount', 'Monthly amount', it.amount, 'required')}
       <label class="field"><span>Category</span><select name="category">${CATEGORIES.map(c => `<option ${c === it.category ? 'selected' : ''}>${c}</option>`).join('')}${!CATEGORIES.includes(it.category) && it.category ? `<option selected>${esc(it.category)}</option>` : ''}</select></label>
-      ${moneyField('balance', 'Balance (optional, for debts and savings)', it.balance ?? '', 'min="-1000000"')}
+      <label class="field debt-only" ${it.kind === 'debt' ? '' : 'hidden'}><span>Kind of debt</span><select name="debtType">${Object.entries(DEBT_TYPES).map(([k, l]) => `<option value="${k}" ${k === (it.debtType || 'card') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="toggle saving-only" ${it.kind === 'saving' ? '' : 'hidden'}><input type="checkbox" name="longTerm" ${it.longTerm ? 'checked' : ''}><span><b>Long-term saving</b><br><span class="muted small">Counts towards your ISA totals on Insights.</span></span></label>
+      <div class="balance-field">${moneyField('balance', 'Balance today (optional)', it.balance ?? '', 'min="-1000000"')}</div>
+      <div class="balloon-field" ${it.kind === 'debt' && it.debtType === 'pcp' ? '' : 'hidden'}>${moneyField('balloon', 'Final (balloon) payment, if you plan to pay it', it.balloon ?? '')}</div>
       <label class="field"><span>Starts in</span><select name="from">${monthOpts(it.from)}</select></label>
-      <label class="field"><span>Last month</span><select name="until"><option value="">Keeps going</option>${monthOpts(it.until)}</select></label>
+      <label class="field"><span class="until-label">${['lease', 'pcp', 'loan'].includes(it.debtType) && it.kind === 'debt' ? 'Contract end (last payment)' : 'Last month'}</span><select name="until"><option value="">Keeps going</option>${monthOpts(it.until)}</select></label>
       <label class="field"><span>Note</span><input name="note" value="${esc(it.note || '')}" autocomplete="off"></label>
       <button class="btn block" type="submit">${id ? 'Save changes' : 'Add payment'}</button>
     </form>
     ${id ? `<div class="action-list"><button class="btn danger" data-act="delete-item" data-id="${id}">Delete from every month</button></div>` : ''}`);
+  syncItemForm($('#sheet form'));
+}
+function syncItemForm(f) {
+  const F = f.elements; const debt = F.kind.value === 'debt'; const ag = debt && ['lease', 'pcp', 'loan'].includes(F.debtType.value);
+  f.querySelector('.debt-only').hidden = !debt;
+  f.querySelector('.saving-only').hidden = F.kind.value !== 'saving';
+  f.querySelector('.balance-field').hidden = ag || F.kind.value === 'expense';
+  f.querySelector('.balloon-field').hidden = !(debt && F.debtType.value === 'pcp');
+  f.querySelector('.until-label').textContent = ag ? 'Contract end (last payment)' : 'Last month';
 }
 
 function incomeSheet() {
@@ -1056,8 +1098,12 @@ const forms = {
   item: (f, fd) => {
     const id = f.dataset.id;
     const data = { name: fd.get('name').trim(), kind: fd.get('kind'), amount: num(fd.get('amount')), category: fd.get('category'), from: fd.get('from'), until: fd.get('until') || null, note: fd.get('note').trim() || undefined };
-    const bal = String(fd.get('balance')).trim();
+    const bal = String(fd.get('balance') ?? '').trim();
     data.balance = bal === '' ? undefined : round2(parseFloat(bal));
+    data.debtType = data.kind === 'debt' ? fd.get('debtType') : undefined;
+    data.longTerm = data.kind === 'saving' && fd.get('longTerm') === 'on' ? true : undefined;
+    const bl = String(fd.get('balloon') ?? '').trim();
+    data.balloon = data.debtType === 'pcp' && bl !== '' ? num(bl) : undefined;
     if (data.until && data.until < data.from) { toast('The last month is before the start month'); return; }
     snapshot();
     if (id) Object.assign(S.items.find(i => i.id === id), data); else S.items.push({ id: uid(), ...data });
@@ -1178,7 +1224,7 @@ function syncEventForm(f) {
   const src = S.items.find(i => i.id === F.fundFrom.value);
   prev.innerHTML = `About <b>${money0(per)}/month</b> for ${n} month${n === 1 ? '' : 's'}` + (src && src.amount < per ? `. ${esc(src.name)} only puts in ${money0(src.amount)}/month, so the rest won't be covered.` : '.') + (F.potId.value !== '__new' ? ' Anything already in the pot or planned for it counts.' : '');
 }
-document.addEventListener('change', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); });
+document.addEventListener('change', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); const g = e.target.closest('form[data-form=item]'); if (g) syncItemForm(g); });
 document.addEventListener('input', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#sheet').hidden) closeSheet(); });
 $('#settingsBtn').addEventListener('click', settingsSheet);
@@ -1198,7 +1244,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '12 (20 Dec 2026)';
+const APP_VERSION = '13 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
