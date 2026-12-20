@@ -550,7 +550,12 @@ function insightsView() {
   const lt = S.items.filter(i => i.kind === 'saving' && i.longTerm);
   const ltIn = lt.map(i => ({ i, v: shown.reduce((s, v) => s + (v.lines.find(l => l.id === i.id)?.effective || 0), 0) })).filter(x => x.v > 0);
   const ltTotal = ltIn.reduce((s, x) => s + x.v, 0);
-  const ltBal = lt.reduce((s, i) => s + (+i.balance || 0), 0);
+  // All-time contributions: every pay cycle on record up to now, from your budget not your provider's balance.
+  const first = [...Object.keys(S.months), ...lt.map(i => i.from)].sort()[0] || cur;
+  const allKeys = []; for (let k = first; k <= cur; k = addMonths(k, 1)) allKeys.push(k);
+  const allViews = allKeys.map(monthView);
+  const ltAll = lt.map(i => ({ i, v: allViews.reduce((s, v) => s + (v.lines.find(l => l.id === i.id)?.effective || 0), 0) })).filter(x => x.v > 0);
+  const ltAllTotal = ltAll.reduce((s, x) => s + x.v, 0);
   const savingsBal = S.items.filter(i => i.kind === 'saving' && i.balance > 0);
   const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Exp.</th><th>G-free</th><th>Save</th><th>Float</th></tr></thead><tbody>${shown.map(v => `<tr><td>${keyShort(v.k)}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.planned.expense)}</td><td class="num">${money0(v.planned.guilt)}</td><td class="num">${money0(v.planned.save)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table>`;
   const cats = byCategory(sv);
@@ -560,7 +565,7 @@ function insightsView() {
     <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with salary entered</div></div>
     <div class="stat"><div class="l">Into ISAs in ${year}</div><div class="v">${money0(ltTotal)}</div><div class="d">${ltIn.length ? ltIn.map(x => `${esc(x.i.name)} ${money0(x.v)}`).join(' · ') : 'Mark pots as long-term in Regulars'}</div></div>
     <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">cards plus payments left on finance</div></div>
-    <div class="stat"><div class="l">Long-term savings held</div><div class="v">${money0(ltBal)}</div><div class="d">${ltBal ? 'ISA balances you\'ve entered' : 'Add ISA balances in Regulars'}</div></div>
+    <div class="stat"><div class="l">ISA contributions to date</div><div class="v">${money0(ltAllTotal)}</div><div class="d">since ${keyLabel(first)}${ltAll.length ? ' · ' + ltAll.map(x => `${esc(x.i.name)} ${money0(x.v)}`).join(' · ') : ''}</div></div>
   </div>
   <div class="card">
     <div class="row-between"><h2>Month by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
@@ -1244,7 +1249,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '13 (20 Dec 2026)';
+const APP_VERSION = '14 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
