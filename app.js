@@ -21,6 +21,8 @@ function normalise(d) {
   d.events = Array.isArray(d.events) ? d.events : [];
   for (const it of d.items) it.pauses = Array.isArray(it.pauses) ? it.pauses : [];
   d.flags ??= {};
+  // Float pot starts counting leftovers from the pay cycle you were in when it arrived.
+  d.settings.floatPot ??= { start: 0, since: currentKeyFor(d.settings) };
   // v2: everyone gets a Holiday Expenses pot to save into ahead of trips.
   if (!d.flags.holidayPot) {
     if (!d.items.some(i => i.kind === 'saving' && /holiday/i.test(i.name))) {
@@ -222,7 +224,24 @@ function potSeries(e) {
 }
 const cardName = id => S.items.find(i => i.id === id)?.name || 'a card';
 const potName = id => S.items.find(i => i.id === id)?.name || 'a savings pot';
-const moveLabel = x => x === 'float' ? 'Float' : POTS[x] ? POTS[x].name : potName(x);
+const moveLabel = x => x === 'float' ? 'Float' : x === FP ? 'Float pot' : POTS[x] ? POTS[x].name : potName(x);
+
+/* Float pot: each finished pay cycle's leftover (or shortfall) rolls in; moves can draw from it. */
+const FP = 'floatpot';
+const fpSettings = () => S.settings.floatPot || { start: 0, since: currentKey() };
+/** Balance from finished months only (start + every finished month's float since the start month). */
+function floatPotRolled() {
+  const { start, since } = fpSettings();
+  let bal = +start || 0;
+  for (let k = since; k < currentKey(); k = addMonths(k, 1)) { const v = monthView(k); if (v.incomeActual > 0) bal += v.float - (v.fpDraw || 0); }
+  return round2(bal);
+}
+/** What's in the pot and not yet promised: rolled balance less draws in this and future months. */
+function floatPotFree() {
+  const cur = currentKey();
+  const later = Object.entries(S.months).filter(([k]) => k >= cur).reduce((s, [, m]) => s + m.moves.filter(x => x.from === FP).reduce((a, x) => a + x.amount, 0), 0);
+  return round2(floatPotRolled() - later);
+}
 
 function monthView(k) {
   const m = getMonth(k) || { income: [], ov: {}, extras: [], moves: [], guilt: null };
@@ -264,10 +283,13 @@ function monthView(k) {
   const eventLines = events.filter(e => e.pay === 'month').map(e => ({ id: e.id, name: e.name, category: e.category, effective: +e.amount || 0, pot: 'guilt', event: e, kind: 'expense' }));
   const sum = arr => round2(arr.reduce((s, l) => s + l.effective, 0));
   const fromFloat = out.float || 0, toFloat = into.float || 0;
+  // Money from the float pot is extra on top of this month's pay, so it doesn't come out of the savings target.
+  const fpTo = {}; for (const mv of m.moves) if (mv.from === FP) fpTo[mv.to] = (fpTo[mv.to] || 0) + mv.amount;
+  const fpDraw = round2(out[FP] || 0);
   const allowance = {
     expense: round2(income * split.expense / 100 + (into.expense || 0)),
     guilt: round2(income * split.guilt / 100 + (into.guilt || 0)),
-    save: round2(income * split.save / 100 - (into.expense || 0) - (into.guilt || 0) - toFloat + fromFloat),
+    save: round2(income * split.save / 100 - (into.expense || 0) - (into.guilt || 0) - toFloat + fromFloat + (fpTo.expense || 0) + (fpTo.guilt || 0) + (fpTo.float || 0)),
   };
   const guiltBase = m.guilt ?? Math.floor(income * split.guilt / 100);
   // Moves out of a pot into guilt-free top the guilt pot up; float moves change the float directly.
@@ -282,10 +304,10 @@ function monthView(k) {
   const guiltLeft = round2(guiltBase + guiltFromMoves - big);
   // Money taken from savings to the float is already out of "save"; money from float into a pot is already in "save".
   const outTotal = round2(planned.expense + planned.save + planned.guilt);
-  const float = round2(income - outTotal);
+  const float = round2(income - outTotal + fpDraw);
   const all = [...lines, ...extras].filter(l => !l.skip && !l.paused && l.effective > 0);
   const paidCount = all.filter(l => l.paid).length;
-  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, guiltBase, guiltLeft, moves: [...m.moves, ...autoMoves], paidCount, totalCount: all.length, exists: !!getMonth(k) };
+  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, fpDraw, guiltBase, guiltLeft, moves: [...m.moves, ...autoMoves], paidCount, totalCount: all.length, exists: !!getMonth(k) };
 }
 
 function byCategory(v) {
@@ -351,7 +373,11 @@ function applyFunding(e) {
   for (let k = fundStartOf(e); k < e.month; k = addMonths(k, 1)) {
     if (pot && !activeIn(pot, k)) { if (pot.from > k) pot.from = k; else continue; }
     let amount = st.perMonth;
-    if (e.fundFrom && e.fundFrom !== 'float') {
+    if (e.fundFrom === FP) {
+      const avail = Math.max(0, floatPotFree());
+      shortfall += Math.max(0, amount - avail);
+      amount = round2(Math.min(amount, avail));
+    } else if (e.fundFrom && e.fundFrom !== 'float') {
       const src = monthView(k).lines.find(l => l.id === e.fundFrom);
       const avail = src && !src.skip && !src.paused ? src.effective : 0;
       shortfall += Math.max(0, amount - avail);
@@ -446,6 +472,7 @@ function homeView() {
     <p class="sub">Your ${S.settings.split.expense} / ${S.settings.split.guilt} / ${S.settings.split.save} split against what's planned</p>
     ${['expense', 'guilt', 'save'].map(p => potMeter(p, v)).join('')}
   </div>
+  ${floatPotCard()}
   <div class="card">
     <div class="row-between"><h2>Where it goes</h2><button class="btn ghost" data-act="tab" data-tab="month">See all</button></div>
     <p class="sub">Expenses by category this pay cycle</p>
@@ -456,6 +483,16 @@ function homeView() {
     <div class="row-between"><h2>Paid so far</h2><span class="muted small">${v.paidCount} of ${v.totalCount}</span></div>
     <div class="meter" role="img" aria-label="${v.paidCount} of ${v.totalCount} payments ticked off"><i style="width:${v.totalCount ? v.paidCount / v.totalCount * 100 : 0}%;background:var(--good)"></i></div>
     <p class="sub" style="margin:6px 0 0">Tick payments off on the Budget tab as they leave your account.</p>
+  </div>`;
+}
+
+function floatPotCard() {
+  const rolled = floatPotRolled(), free = floatPotFree(), promised = round2(rolled - free);
+  const { since } = fpSettings();
+  return `<div class="card">
+    <div class="row-between"><h2>Float pot</h2><button class="btn ghost" data-act="move" data-id="${FP}">Use it</button></div>
+    <div class="hero ${free < 0 ? 'neg' : ''}" style="font-size:30px">${money(free)}</div>
+    <p class="sub" style="margin:4px 0 0">Free to use${promised > 0 ? ` · ${money(promised)} already set aside for plans and moves` : ''}. Each pay cycle's leftover float lands here when it ends (a short month takes it out). Counting from ${keyLabel(since)}; change the start in Settings.</p>
   </div>`;
 }
 
@@ -887,6 +924,7 @@ function eventSheet(id, month, { fundNow = false } = {}) {
         <label class="field fundstart-field"><span>Start saving from</span><select name="fundStart">${Array.from({ length: 23 }, (_, i) => addMonths(cur, i + 1)).map(k => `<option value="${k}" ${k === fundStartOf(e) ? 'selected' : ''}>${keyLabel(k)}</option>`).join('')}</select></label>
         <label class="field fundfrom-field"><span>Take the money from</span><select name="fundFrom">
           <option value="float" ${(e.fundFrom || 'float') === 'float' ? 'selected' : ''}>My float (spare money each month)</option>
+          <option value="${FP}" ${e.fundFrom === FP ? 'selected' : ''}>Float pot (${money0(floatPotFree())} free)</option>
           ${pots.map(p => `<option value="${p.id}" ${p.id === e.fundFrom ? 'selected' : ''}>${esc(p.name)}${p.amount ? ` (${money0(p.amount)}/month)` : ''}</option>`).join('')}
         </select></label>
         <p class="small fund-preview" style="margin:-4px 0 8px"></p>
@@ -1018,7 +1056,7 @@ function moveSheet(potId) {
   const sources = pots.filter(l => l.effective > 0);
   const pot = pots.find(l => l.id === potId);
   // Opening from an empty pot (like Holiday Expenses) means "move money in"; otherwise default to moving out of it.
-  const defFrom = pot && pot.effective > 0 ? pot.id : 'float';
+  const defFrom = potId === FP ? FP : pot && pot.effective > 0 ? pot.id : 'float';
   const defTo = pot && pot.effective <= 0 ? pot.id : 'expense';
   const opt = (val, label, sel) => `<option value="${val}" ${val === sel ? 'selected' : ''}>${esc(label)}</option>`;
   openSheet(`<h2>Move money</h2>
@@ -1026,6 +1064,7 @@ function moveSheet(potId) {
     <form data-form="move">
       <label class="field"><span>From</span><select name="from">
         ${opt('float', `Float (${money(v.float)} spare)`, defFrom)}
+        ${opt(FP, `Float pot (${money(floatPotFree())} free)`, defFrom)}
         ${sources.map(l => opt(l.id, `${l.name} (${money(l.effective)} going in)`, defFrom)).join('')}
       </select></label>
       ${moneyField('amount', 'How much', '', 'required')}
@@ -1063,6 +1102,8 @@ function settingsSheet() {
         <option value="after" ${s.weekendRule === 'after' ? 'selected' : ''}>Paid the Monday after</option>
         <option value="none" ${s.weekendRule === 'none' ? 'selected' : ''}>Paid on the day</option></select></label>
       ${moneyField('notional', `Projected monthly salary (used until the real one is entered${S && S.settings.notional == null ? `, currently your last salary ${money(notionalIncome())}` : ''})`, s.notional ?? '', 'data-nofocus="1" placeholder="Use my last salary"')}
+      ${moneyField('fpStart', 'Float pot starting balance (spare money already in your account)', S ? fpSettings().start || '' : '', 'data-nofocus="1" placeholder="0"')}
+      ${S ? `<label class="field"><span>Float pot counts leftovers from</span><select name="fpSince">${Array.from({ length: 25 }, (_, i) => addMonths(currentKey(), i - 12)).map(k => `<option value="${k}" ${k === fpSettings().since ? 'selected' : ''}>${keyLabel(k)}</option>`).join('')}</select></label>` : ''}
       <span class="muted small">Income split (%)</span>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
         <label class="field"><span>Expenses</span><input name="se" type="number" min="0" max="100" inputmode="numeric" value="${s.split.expense}"></label>
@@ -1252,7 +1293,11 @@ const forms = {
     const v = monthView(ui.month); const from = fd.get('from'); const to = fd.get('to'); const amount = num(fd.get('amount'));
     if (!(amount > 0)) return toast('Enter an amount');
     if (from === to) return toast('Pick two different places');
-    if (from !== 'float') {
+    if (from === FP) {
+      if (to === 'float') return toast('Pick where the float pot money should go');
+      const free = floatPotFree();
+      if (amount > free) return toast(`Only ${money(free)} is free in your float pot`);
+    } else if (from !== 'float') {
       const l = v.lines.find(x => x.id === from);
       if (amount > l.effective) return toast(`Only ${money(l.effective)} is going into ${l.name} this month`);
     }
@@ -1310,6 +1355,7 @@ const forms = {
     if (!S) S = normalise({ items: [], months: {}, goals: [] });
     const nv = String(fd.get('notional')).trim();
     Object.assign(S.settings, { payday, weekendRule: fd.get('weekendRule'), split, theme: fd.get('theme'), notional: nv === '' ? null : num(nv) });
+    if (fd.get('fpSince')) S.settings.floatPot = { start: num(fd.get('fpStart') || 0), since: fd.get('fpSince') };
     ui.month = null; commit('Settings saved');
   },
 };
@@ -1378,7 +1424,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '19 (20 Dec 2026)';
+const APP_VERSION = '20 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
