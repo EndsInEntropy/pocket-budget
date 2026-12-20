@@ -109,9 +109,9 @@ export function stackedColumns({ labels, series, line, height = 220, selected = 
 }
 
 /** Single-series line with area wash, e.g. a debt balance projection. */
-export function lineArea({ labels, values, color, height = 160, tickEvery = 1 }) {
+export function lineArea({ labels, values, color, height = 160, tickEvery = 1, target = null, targetLabel = '' }) {
   const W = 340, H = height, padL = 40, padR = 8, padT = 10, padB = 22;
-  const ymax = niceMax(Math.max(...values));
+  const ymax = niceMax(Math.max(...values, target || 0));
   const ih = H - padT - padB, iw = W - padL - padR;
   const x = i => padL + (values.length < 2 ? iw / 2 : iw * i / (values.length - 1));
   const y = v => padT + ih - v / ymax * ih;
@@ -124,6 +124,7 @@ export function lineArea({ labels, values, color, height = 160, tickEvery = 1 })
   out += `<path d="${d}L${x(values.length - 1)},${y(0)}L${x(0)},${y(0)}Z" fill="${color}" opacity=".1"/>`;
   out += `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
   labels.forEach((l, i) => { if (i % tickEvery === 0 || i === labels.length - 1) out += `<text x="${x(i)}" y="${H - 6}" text-anchor="middle">${esc(l)}</text>`; });
+  if (target != null) out += `<line class="ref" x1="${padL}" x2="${W - padR}" y1="${y(target)}" y2="${y(target)}"/><text class="label" x="${W - padR}" y="${y(target) - 5}" text-anchor="end">${esc(targetLabel || 'Target ' + money0(target))}</text>`;
   const last = values.length - 1;
   out += `<circle cx="${x(last)}" cy="${y(values[last])}" r="4" fill="${color}" stroke="var(--surface)" stroke-width="2"/>`;
   const band = iw / Math.max(1, values.length);
@@ -173,4 +174,69 @@ export function multiLine({ labels, series, marks = [], tips = [], height = 230,
     out += `<rect class="hit" x="${x(i) - band / 2}" y="0" width="${band}" height="${H}" data-tip="${esc(tip)}" ${onSelectAttr}="${i}" tabindex="0"/>`;
   });
   return out + '</svg>';
+}
+
+/**
+ * Plan timeline: months across, one column per plan in its month, height = cost.
+ * bars: [{i, amount, color, label?, tip, sel?, tail?: [{i, v}]}]  tail = remaining balance after the month (fades out).
+ */
+export function planTimeline({ labels, bars, height = 220, onSelectAttr = 'data-ahead', selected = -1 }) {
+  const W = 340, H = height, padL = 40, padR = 8, padT = 22, padB = 24;
+  const n = labels.length;
+  const ymax = niceMax(Math.max(1, ...bars.flatMap(b => [b.amount, ...(b.tail || []).map(t => t.v)])));
+  const ih = H - padT - padB, iw = W - padL - padR, band = iw / n;
+  const x = i => padL + band * i + band / 2;
+  const y = v => padT + ih - v / ymax * ih;
+  let defs = '', out = '';
+  if (selected >= 0) out += `<rect class="sel" x="${x(selected) - band / 2}" y="${padT}" width="${band}" height="${ih}" rx="6"/>`;
+  for (let t = 0; t <= 4; t++) {
+    const v = ymax / 4 * t, yy = y(v);
+    out += `<line class="${t ? 'grid' : 'base'}" x1="${padL}" x2="${W - padR}" y1="${yy}" y2="${yy}"/><text x="${padL - 6}" y="${yy + 3.5}" text-anchor="end">${compact(v)}</text>`;
+  }
+  labels.forEach((l, i) => out += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle">${esc(l)}</text>`);
+  // Lay out bars that share a month side by side.
+  const byMonth = {};
+  bars.forEach(b => (byMonth[b.i] ??= []).push(b));
+  const placed = [];
+  for (const [i, list] of Object.entries(byMonth)) {
+    const gap = 2, bw = Math.min(16, (band - 4 - gap * (list.length - 1)) / list.length);
+    const total = bw * list.length + gap * (list.length - 1);
+    list.forEach((b, k) => placed.push({ ...b, bx: x(+i) - total / 2 + k * (bw + gap), bw }));
+  }
+  // Tails first so bars sit on top.
+  placed.forEach((b, idx) => {
+    if (!b.tail || !b.tail.length) return;
+    const gid = `tail${idx}`;
+    defs += `<linearGradient id="${gid}" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="${b.color}" stop-opacity=".45"/><stop offset="1" stop-color="${b.color}" stop-opacity=".04"/></linearGradient>`;
+    const pts = [[b.bx + b.bw, y(b.amount)], ...b.tail.map(t => [Math.min(W - padR, x(t.i)), y(t.v)])];
+    const d = pts.map((p, k) => (k ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('') + `L${pts.at(-1)[0].toFixed(1)},${y(0)}L${(b.bx + b.bw).toFixed(1)},${y(0)}Z`;
+    out += `<path d="${d}" fill="url(#${gid})"/>`;
+    out += `<path d="${pts.map((p, k) => (k ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('')}" fill="none" stroke="${b.color}" stroke-width="1.5" stroke-opacity=".5" stroke-linecap="round"/>`;
+  });
+  placed.forEach(b => {
+    const top = y(b.amount), h = Math.max(2, y(0) - top);
+    const r = Math.min(4, b.bw / 2, h);
+    out += `<path d="M${b.bx},${y(0)}V${top + r}Q${b.bx},${top} ${b.bx + r},${top}H${b.bx + b.bw - r}Q${b.bx + b.bw},${top} ${b.bx + b.bw},${top + r}V${y(0)}Z" fill="${b.color}"/>`;
+  });
+  // Selective labels: the biggest plans, and never two in neighbouring months.
+  const used = []; const seen = new Set();
+  placed.slice().sort((a, b) => b.amount - a.amount).forEach(b => {
+    if (!b.label || used.length >= 4) return;
+    const cx = b.bx + b.bw / 2;
+    const anchor = b.i <= 0 ? 'start' : b.i >= n - 1 ? 'end' : 'middle';
+    const w = b.label.length * 6.4 + 6;
+    const x0 = anchor === 'start' ? b.bx : anchor === 'end' ? b.bx + b.bw - w : cx - w / 2;
+    const ty = Math.max(12, y(b.amount) - 6);
+    // Skip a label that would overlap one already placed (measured, not guessed by month).
+    if (seen.has(b.i)) return; seen.add(b.i); // only the biggest plan in a month gets a label
+    if (used.some(u => x0 < u.x1 && x0 + w > u.x0 && Math.abs(ty - u.y) < 22)) return;
+    used.push({ x0, x1: x0 + w, y: ty });
+    out += `<text class="label" x="${anchor === 'start' ? b.bx : anchor === 'end' ? b.bx + b.bw : cx}" y="${ty}" text-anchor="${anchor}" style="font-weight:600">${esc(b.label)}</text>`;
+  });
+  placed.forEach(b => {
+    out += `<rect class="hit" x="${b.bx - 3}" y="${padT}" width="${b.bw + 6}" height="${ih}" data-tip="${esc(b.tip)}" ${onSelectAttr}="${b.i}" tabindex="0"/>`;
+  });
+  // Empty months still select on tap.
+  labels.forEach((_, i) => { if (!byMonth[i]) out += `<rect class="hit" x="${x(i) - band / 2}" y="${padT}" width="${band}" height="${ih}" ${onSelectAttr}="${i}"/>`; });
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Timeline of planned costs">${defs ? `<defs>${defs}</defs>` : ''}${out}</svg>`;
 }

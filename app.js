@@ -1,4 +1,4 @@
-import { esc, money, money0, segBar, hbars, stackedColumns, lineArea, multiLine } from './charts.js';
+import { esc, money, money0, segBar, hbars, stackedColumns, lineArea, planTimeline } from './charts.js';
 
 /* ---------------- storage ---------------- */
 const KEY = 'pocket-budget.v1';
@@ -148,6 +148,21 @@ function cardClears(cardId, fc) {
   if (pay <= 0) return null;
   const n = Math.ceil(last.bal / pay);
   return n > 120 ? null : addMonths(last.k, n);
+}
+const PAY_COLORS = { pot: 'var(--pot-save)', card: 'var(--pot-guilt)', month: 'var(--pot-expense)' };
+/** Forecast balance of a plan's pot at the end of each month from now up to the plan's month. */
+function potSeries(e) {
+  const cur = currentKey();
+  const pot = S.items.find(i => i.id === e.potId);
+  let v = pot?.balance > 0 ? pot.balance : 0;
+  const out = [];
+  for (let k = cur; k <= e.month; k = addMonths(k, 1)) {
+    if (k < e.month) v += monthView(k).lines.find(l => l.id === e.potId)?.effective || 0;
+    // Earlier plans spend from the same pot in their month.
+    v -= S.events.filter(o => o.id !== e.id && o.pay === 'pot' && o.potId === e.potId && o.month === k && o.month < e.month).reduce((s, o) => s + (+o.amount || 0), 0);
+    out.push({ k, v: round2(Math.max(0, v)) });
+  }
+  return out;
 }
 const cardName = id => S.items.find(i => i.id === id)?.name || 'a card';
 const potName = id => S.items.find(i => i.id === id)?.name || 'a savings pot';
@@ -595,15 +610,33 @@ function aheadView() {
   const sel = ui.aheadSel >= 0 && ui.aheadSel < 12 ? ui.aheadSel : 0;
   const outs = views.map(v => v.out).slice().sort((a, b) => a - b);
   const typical = outs[Math.floor(outs.length / 2)];
-  const series = [
-    { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null), dashed: views.map(v => v.projected) },
-    { name: 'Expenses', color: 'var(--pot-expense)', values: views.map(v => v.planned.expense) },
-    { name: 'Guilt-free', color: 'var(--pot-guilt)', values: views.map(v => v.planned.guilt) },
-    { name: 'Savings', color: 'var(--pot-save)', values: views.map(v => v.planned.save) },
-  ];
-  // Months with any plan get highlighted; the plans themselves go in the tooltip.
-  const marks = views.map((v, i) => (v.events.length ? i : -1)).filter(i => i >= 0);
-  const tips = views.map(v => v.events.length ? '<hr style="border:0;border-top:1px solid rgba(255,255,255,.25);margin:6px 0">' + v.events.map(e => `◆ <b>${esc(e.name)}</b> ${money0(e.amount)}<br><span style="opacity:.8">${e.pay === 'pot' ? 'from ' + esc(potName(e.potId)) : e.pay === 'card' ? 'on ' + esc(cardName(e.cardId)) : 'in this month\'s expenses'}</span>`).join('<br>') : '');
+  const upcoming = S.events.filter(e => e.month >= keys[0] && e.month <= keys[11]).sort((x, y2) => x.month.localeCompare(y2.month) || (+y2.amount - +x.amount));
+  const bars = upcoming.map(e => {
+    const i = keys.indexOf(e.month);
+    const short = e.name.length > 11 ? e.name.slice(0, 10) + '…' : e.name;
+    let tip = `<b>${esc(e.name)}</b> · ${money0(e.amount)}<br>${keyLabel(e.month)} · ${esc(e.category)}<br>`;
+    let tail;
+    if (e.pay === 'pot') {
+      const st = planStatus(e);
+      tip += `From ${esc(potName(e.potId))}<br>${st ? (st.onTrack ? '✓ On track, ' : `▼ ${money0(st.short)} short, `) + `${money0(st.have)} saved by then` : ''}`;
+    } else if (e.pay === 'card') {
+      const fc = cardForecast(e.cardId, 120);
+      const at = fc.find(x => x.k === e.month);
+      const clears = cardClears(e.cardId, fc);
+      tip += `On ${esc(cardName(e.cardId))}<br>Balance after ${money0(at?.bal || 0)}<br>${clears ? 'Clears by ' + keyLabel(clears) : 'No clear date at current payments'}`;
+      tail = [];
+      for (let j = i + 1; j < 12; j++) {
+        const v = Math.min(+e.amount, fc.find(x => x.k === keys[j])?.bal ?? 0);
+        tail.push({ i: j, v });
+        if (v <= 0) break;
+      }
+      if (tail.length && tail.at(-1).v > 0) tail.push({ i: 12, v: tail.at(-1).v }); // carries on past the chart
+    } else {
+      tip += `From ${LONG[parseKey(e.month).m]}'s budget`;
+    }
+    return { i, amount: +e.amount, color: PAY_COLORS[e.pay], label: short, tip, tail };
+  });
+  const potPlans = upcoming.filter(e => e.pay === 'pot');
   const sv = views[sel];
   const reasons = monthReasons(sv, typical);
   const lowest = views.reduce((a, b) => (b.float < a.float ? b : a));
@@ -611,7 +644,7 @@ function aheadView() {
   const bigTotal = S.events.filter(e => e.month >= cur && e.month <= keys[11]).reduce((s, e) => s + +e.amount, 0);
   const plans = S.events.filter(e => e.month >= cur).sort((a, b) => a.month.localeCompare(b.month));
   const past = S.events.filter(e => e.month < cur);
-  const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Out</th><th>Big</th><th>Float</th></tr></thead><tbody>${views.map(v => `<tr><td>${keyShort(v.k)}${v.projected ? '*' : ''}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.out)}</td><td class="num">${money0(v.big)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table><p class="tiny muted">* projected salary</p>`;
+  const table = `<table class="data"><thead><tr><th>Month</th><th>Plan</th><th>Cost</th><th>Paid</th></tr></thead><tbody>${upcoming.map(e => `<tr><td>${keyShort(e.month)}</td><td style="text-align:left">${esc(e.name)}</td><td class="num">${money0(e.amount)}</td><td>${e.pay === 'pot' ? 'Pot' : e.pay === 'card' ? 'Card' : 'Budget'}</td></tr>`).join('') || '<tr><td colspan="4">Nothing planned</td></tr>'}</tbody></table>`;
   return `<div class="cycle-head"><div><h1>Year ahead</h1><div class="dates">${keyLabel(keys[0])} to ${keyLabel(keys[11])}</div></div></div>
   <div class="stat-grid" style="margin:12px 0">
     <div class="stat"><div class="l">Income, 12 months</div><div class="v">${money0(projIncome)}</div><div class="d">${views.filter(v => v.projected).length} month${views.filter(v => v.projected).length === 1 ? '' : 's'} projected at ${money0(notionalIncome())}</div></div>
@@ -620,11 +653,18 @@ function aheadView() {
     <div class="stat"><div class="l">Typical month out</div><div class="v">${money0(typical)}</div><div class="d">middle of the next 12</div></div>
   </div>
   <div class="card">
-    <div class="row-between"><h2>Month by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
-    <p class="sub">Tap a month for details. Dashed income is projected salary.</p>
-    ${ui.showTable ? table : multiLine({ labels: keys.map(keyShort), series, marks, tips, selected: sel, onSelectAttr: 'data-ahead' })}
-    <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key line" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key" style="background:var(--big);transform:rotate(45deg) scale(.8)"></i>Month with a plan</span></div>
+    <div class="row-between"><h2>Plan timeline</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
+    <p class="sub">Each plan in its month, sized by cost. Card spending trails off until it's paid. Tap a bar for details.</p>
+    ${ui.showTable ? table : bars.length ? planTimeline({ labels: keys.map(keyShort), bars, selected: sel }) : '<div class="empty">Nothing planned in the next 12 months yet. Tap + to add a holiday, a big cost or a card purchase.</div>'}
+    <div class="legend" style="margin-top:8px"><span><i class="key" style="background:${PAY_COLORS.pot}"></i>From a savings pot</span><span><i class="key" style="background:${PAY_COLORS.card}"></i>On a credit card</span><span><i class="key" style="background:${PAY_COLORS.month}"></i>From that month's budget</span></div>
   </div>
+  ${potPlans.length ? `<div class="card"><h2>Pots filling up</h2><p class="sub">Each pot's forecast balance up to the plan, against what you need.</p>${potPlans.map(e => {
+    const s = potSeries(e);
+    const st = planStatus(e);
+    return `<div style="margin-top:12px"><div class="row-between"><b>${esc(e.name)}</b><span class="status ${st.onTrack ? 'ok' : 'bad'}">${st.onTrack ? '✓ On track' : `▼ ${money0(st.short)} short`}</span></div>
+      <p class="small muted" style="margin:2px 0 4px">${esc(potName(e.potId))} · ${money0(st.have)} of ${money0(e.amount)} by ${keyLabel(e.month)}</p>
+      ${lineArea({ labels: s.map(x => keyShort(x.k)), values: s.map(x => x.v), color: PAY_COLORS.pot, height: 110, tickEvery: s.length > 7 ? 2 : 1, target: +e.amount, targetLabel: 'Need ' + money0(e.amount) })}</div>`;
+  }).join('')}</div>` : ''}
   <div class="card">
     <div class="row-between"><h2>${keyLabel(sv.k)}</h2><button class="btn ghost" data-act="goto-month" data-k="${sv.k}">Open month</button></div>
     <p class="sub">Out ${money0(sv.out)} · float ${money0(sv.float)}${sv.projected ? ' · projected salary' : ''}</p>
@@ -1122,7 +1162,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '7 (20 Dec 2026)';
+const APP_VERSION = '8 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
