@@ -9,6 +9,10 @@ A private monthly budget that installs on your phone as an app (PWA). There is n
 - **Regular payments** (standing orders, direct debits, savings, debt payments) roll into every month automatically.
 - **Flexible per month:** change an amount for one month only, skip it this month, stop it from a given month, or delete it everywhere. Every change has an undo.
 - **Move savings into spending:** take some of a savings standing order this month and put it into Expenses, Guilt-free or Float.
+- **Pause** any regular payment (handy for subscriptions) from a month until you resume it, without deleting it.
+- **Projected salary:** months without a real salary yet use a projected one (your last salary, or a figure you set in Settings), clearly marked as projected.
+- **Year ahead:** plan holidays, big costs and savings goals in future months. Pay from that month's budget, or from a savings pot with a suggested monthly amount to be ready in time. The chart labels spikes and explains what's in each month.
+- **Move money** between savings pots, the float and your spending for any month (e.g. top up Holiday Expenses ahead of a trip).
 - **One-offs**, paid ticks, debt balances with a payoff estimate, savings balances, goals.
 - **Charts:** income split, pot meters, spending by category, 12-month history (with a table view).
 

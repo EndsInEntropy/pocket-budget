@@ -16,6 +16,7 @@
   --pot-save: #00b894;
   --pot-float: #c9ccd1;
   --debt: #6a4ce2;
+  --big: #f2a600;
   --good: #0aac23;
   --good-ink: #006c10;
   --warning: #fbb315;
@@ -32,7 +33,7 @@
     --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
     --border: rgba(255, 255, 255, 0.10); --accent: #338ced;
     --pot-expense: #338ced; --pot-guilt: #e76624; --pot-save: #00a888; --pot-float: #4a4d52;
-    --debt: #9887ef; --good-ink: #53c556; --critical-ink: #eb6263; --shadow: none;
+    --debt: #9887ef; --big: #d28e05; --good-ink: #53c556; --critical-ink: #eb6263; --shadow: none;
   }
 }
 :root[data-theme="dark"] {
@@ -41,7 +42,7 @@
   --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, 0.10); --accent: #338ced;
   --pot-expense: #338ced; --pot-guilt: #e76624; --pot-save: #00a888; --pot-float: #4a4d52;
-  --debt: #9887ef; --good-ink: #53c556; --critical-ink: #eb6263; --shadow: none;
+  --debt: #9887ef; --big: #d28e05; --good-ink: #53c556; --critical-ink: #eb6263; --shadow: none;
 }
 
 * { box-sizing: border-box; }
@@ -58,7 +59,7 @@ button { cursor: pointer; }
 .icon-btn:active { background: var(--surface-2); }
 
 main { padding: 4px 16px 24px; max-width: 640px; margin: 0 auto; outline: none; }
-.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; display: grid; grid-template-columns: repeat(4, 1fr);
+.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; display: grid; grid-template-columns: repeat(5, 1fr);
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--border); }
 .tabbar button { border: 0; background: none; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0; color: var(--ink-2); font-size: 12px; font-weight: 500; border-radius: 14px; }
 .tabbar svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -205,3 +206,12 @@ table.data th { color: var(--ink-2); font-weight: 500; }
 .filters button { flex: none; border: 1px solid var(--border); background: var(--surface); border-radius: 999px; padding: 7px 12px; font-size: 13px; }
 .filters button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
 @media (forced-colors: active) { .segbar > div, .meter > i, .hbar .track i { forced-color-adjust: none; border: 1px solid CanvasText; } }
+
+/* projections & plans */
+.tag.proj, .chip.proj { background: none; border: 1.5px dashed var(--ink-2); color: var(--ink); }
+.tag.proj { padding: 1px 7px; }
+.item.projected { background: repeating-linear-gradient(135deg, transparent 0 8px, color-mix(in srgb, var(--ink) 4%, transparent) 8px 10px); }
+.item.projected .amt { color: var(--ink-2); font-style: italic; }
+.proj-dot { border: 2px dashed var(--good); background: none !important; }
+.plan-head { display: flex; justify-content: space-between; align-items: flex-start; width: 100%; background: none; border: 0; padding: 0; text-align: left; font-size: 15px; }
+.card.plan .meter { margin-top: 4px; }

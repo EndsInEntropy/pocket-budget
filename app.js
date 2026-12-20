@@ -7,7 +7,7 @@ const uid = () => Math.random().toString(36).slice(2, 10);
 const clone = o => JSON.parse(JSON.stringify(o));
 
 const DEFAULT_SETTINGS = { payday: 24, weekendRule: 'before', currency: 'GBP', split: { expense: 68, guilt: 15, save: 17 }, theme: 'auto' };
-let S = load();
+let S = null;
 let undoSnap = null;
 
 function load() {
@@ -18,9 +18,21 @@ function normalise(d) {
   d.settings = { ...DEFAULT_SETTINGS, ...(d.settings || {}), split: { ...DEFAULT_SETTINGS.split, ...(d.settings?.split || {}) } };
   d.goals = (d.goals || []).map(g => typeof g === 'string' ? { id: uid(), text: g, done: false } : g);
   for (const m of Object.values(d.months)) { m.income ??= []; m.ov ??= {}; m.extras ??= []; m.moves ??= []; if (m.guilt === undefined) m.guilt = null; }
-  d.version = 1;
+  d.events = Array.isArray(d.events) ? d.events : [];
+  for (const it of d.items) it.pauses = Array.isArray(it.pauses) ? it.pauses : [];
+  d.flags ??= {};
+  // v2: everyone gets a Holiday Expenses pot to save into ahead of trips.
+  if (!d.flags.holidayPot) {
+    if (!d.items.some(i => i.kind === 'saving' && /holiday/i.test(i.name))) {
+      d.items.push({ id: uid(), name: 'Holiday Expenses', kind: 'saving', category: 'Savings', amount: 0, from: currentKeyFor(d.settings), until: null, pauses: [], note: 'Spend from this on holiday instead of guilt-free' });
+    }
+    d.flags.holidayPot = true;
+  }
+  d.version = 2;
   return d;
 }
+// currentKey() needs S.settings; during load S isn't set yet.
+function currentKeyFor(settings) { const prev = S; S = { settings }; try { return currentKey(); } finally { S = prev; } }
 function save() { localStorage.setItem(KEY, JSON.stringify(S)); }
 function snapshot() { undoSnap = clone(S); }
 function undo() { if (undoSnap) { S = undoSnap; undoSnap = null; save(); render(); toast('Undone'); } }
@@ -64,10 +76,16 @@ const POTS = {
   save: { name: 'Savings', color: 'var(--pot-save)' },
 };
 const potOf = kind => kind === 'saving' ? 'save' : 'expense';
-const CATEGORIES = ['Household', 'Bills', 'Car', 'Insurance', 'Subscriptions', 'Kids', 'Travel', 'Health & fitness', 'Debt', 'Savings', 'Charity', 'Other'];
+const CATEGORIES = ['Household', 'Bills', 'Car', 'Insurance', 'Subscriptions', 'Kids', 'Travel', 'Holiday', 'Gifts', 'Health & fitness', 'Home', 'Debt', 'Savings', 'Charity', 'Other'];
+const EVENT_TYPES = {
+  holiday: { label: 'Holiday', category: 'Holiday', pay: 'pot' },
+  expense: { label: 'Big expense', category: 'Car', pay: 'month' },
+  fund: { label: 'Savings goal', category: 'Gifts', pay: 'pot' },
+};
 const round2 = v => Math.round(v * 100) / 100;
 
 const activeIn = (it, k) => it.from <= k && (!it.until || k <= it.until);
+const pauseAt = (it, k) => (it.pauses || []).find(p => p.from <= k && (!p.until || k <= p.until));
 const getMonth = k => S.months[k];
 function ensureMonth(k) { return S.months[k] ??= { income: [], ov: {}, extras: [], moves: [], guilt: null }; }
 
@@ -75,48 +93,90 @@ function lastIncomeBefore(k) {
   const keys = Object.keys(S.months).filter(x => x < k && S.months[x].income.length).sort();
   return keys.length ? S.months[keys.at(-1)].income : [];
 }
+/** The salary used for months where nothing has been entered yet. */
+function notionalIncome() {
+  if (S.settings.notional != null && S.settings.notional !== '') return +S.settings.notional;
+  const last = lastIncomeBefore('9999-12');
+  return round2(last.reduce((s, i) => s + (+i.amount || 0), 0));
+}
+const savingPots = () => S.items.filter(i => i.kind === 'saving');
+const potName = id => S.items.find(i => i.id === id)?.name || 'a savings pot';
+const moveLabel = x => x === 'float' ? 'Float' : POTS[x] ? POTS[x].name : potName(x);
 
 function monthView(k) {
   const m = getMonth(k) || { income: [], ov: {}, extras: [], moves: [], guilt: null };
-  const income = round2(m.income.reduce((s, i) => s + (+i.amount || 0), 0));
+  const incomeActual = round2(m.income.reduce((s, i) => s + (+i.amount || 0), 0));
+  const notional = incomeActual > 0 ? 0 : notionalIncome();
+  const projected = incomeActual === 0 && notional > 0;
+  const income = projected ? notional : incomeActual;
   const split = S.settings.split;
-  const movedFrom = {}; const movedTo = { expense: 0, guilt: 0, float: 0 };
-  for (const mv of m.moves) { movedFrom[mv.from] = (movedFrom[mv.from] || 0) + mv.amount; movedTo[mv.to] = (movedTo[mv.to] || 0) + mv.amount; }
+  const out = {}; const into = {};
+  for (const mv of m.moves) { out[mv.from] = (out[mv.from] || 0) + mv.amount; into[mv.to] = (into[mv.to] || 0) + mv.amount; }
   const lines = S.items.filter(it => activeIn(it, k)).map(it => {
     const ov = m.ov[it.id] || {};
     const planned = ov.amount ?? it.amount;
-    const moved = movedFrom[it.id] || 0;
-    const effective = ov.skip ? 0 : Math.max(0, round2(planned - moved));
-    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base: it.amount, planned, moved, effective, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== it.amount, pot: potOf(it.kind) };
+    const paused = !!pauseAt(it, k);
+    const moved = out[it.id] || 0, added = into[it.id] || 0;
+    const effective = (ov.skip || paused) ? 0 : Math.max(0, round2(planned - moved + added));
+    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base: it.amount, planned, moved, added, effective, paused, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== it.amount, pot: potOf(it.kind) };
   });
   const extras = m.extras.map(x => ({ ...x, extra: true, effective: +x.amount || 0, kind: x.pot === 'save' ? 'saving' : 'expense', paid: !!x.paid }));
+  const events = S.events.filter(e => e.month === k);
+  const eventLines = events.filter(e => e.pay === 'month').map(e => ({ id: e.id, name: e.name, category: e.category, effective: +e.amount || 0, pot: 'expense', event: e, kind: 'expense' }));
   const sum = arr => round2(arr.reduce((s, l) => s + l.effective, 0));
+  const fromFloat = out.float || 0, toFloat = into.float || 0;
   const allowance = {
-    expense: round2(income * split.expense / 100 + movedTo.expense),
-    guilt: round2(income * split.guilt / 100 + movedTo.guilt),
-    save: round2(income * split.save / 100 - (movedTo.expense + movedTo.guilt + movedTo.float)),
+    expense: round2(income * split.expense / 100 + (into.expense || 0)),
+    guilt: round2(income * split.guilt / 100 + (into.guilt || 0)),
+    save: round2(income * split.save / 100 - (into.expense || 0) - (into.guilt || 0) - toFloat + fromFloat),
   };
   const guiltBase = m.guilt ?? Math.floor(income * split.guilt / 100);
+  // Moves out of a pot into guilt-free top the guilt pot up; float moves change the float directly.
+  const guiltFromMoves = into.guilt || 0;
+  const big = sum(eventLines);
   const planned = {
-    expense: sum([...lines, ...extras].filter(l => l.pot === 'expense' || (l.extra && l.pot === 'expense'))),
+    expense: sum([...lines.filter(l => l.pot === 'expense'), ...extras.filter(x => x.pot === 'expense'), ...eventLines]),
     save: sum([...lines.filter(l => l.pot === 'save'), ...extras.filter(x => x.pot === 'save')]),
-    guilt: round2(guiltBase + movedTo.guilt),
+    guilt: round2(guiltBase + guiltFromMoves),
   };
-  const out = round2(planned.expense + planned.save + planned.guilt);
-  const float = round2(income - out);
-  const all = [...lines, ...extras].filter(l => !l.skip && l.effective > 0);
+  // Money taken from savings to the float is already out of "save"; money from float into a pot is already in "save".
+  const outTotal = round2(planned.expense + planned.save + planned.guilt);
+  const float = round2(income - outTotal);
+  const all = [...lines, ...extras].filter(l => !l.skip && !l.paused && l.effective > 0);
   const paidCount = all.filter(l => l.paid).length;
-  return { k, m, income, lines, extras, allowance, planned, out, float, guiltBase, moves: m.moves, paidCount, totalCount: all.length, exists: !!getMonth(k) };
+  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, guiltBase, moves: m.moves, paidCount, totalCount: all.length, exists: !!getMonth(k) };
 }
 
 function byCategory(v) {
   const map = {};
-  for (const l of [...v.lines, ...v.extras]) if (l.pot === 'expense' && l.effective > 0) map[l.category || 'Other'] = (map[l.category || 'Other'] || 0) + l.effective;
+  for (const l of [...v.lines, ...v.extras, ...v.eventLines]) if (l.pot === 'expense' && l.effective > 0) map[l.category || 'Other'] = (map[l.category || 'Other'] || 0) + l.effective;
   return Object.entries(map).map(([label, value]) => ({ label, value: round2(value) })).sort((a, b) => b.value - a.value);
 }
 
+/** How a pot-funded plan is tracking: what the pot should hold by then vs. what's needed. */
+function planStatus(e) {
+  const cur = currentKey();
+  if (e.pay !== 'pot') return null;
+  const pot = S.items.find(i => i.id === e.potId);
+  // Saving starts from next pay cycle: this month's money is usually already committed.
+  const start = addMonths(cur, 1);
+  const monthsLeft = Math.max(0, (parseKey(e.month).y - parseKey(start).y) * 12 + parseKey(e.month).m - parseKey(start).m);
+  let have = pot?.balance > 0 ? pot.balance : 0;
+  for (let k = cur; k < e.month; k = addMonths(k, 1)) {
+    have += monthView(k).lines.find(l => l.id === e.potId)?.effective || 0;
+  }
+  // Earlier plans drawing on the same pot come off first.
+  const earlier = S.events.filter(o => o.id !== e.id && o.pay === 'pot' && o.potId === e.potId && (o.month < e.month || (o.month === e.month && o.id < e.id)) && o.month >= cur);
+  have -= earlier.reduce((s, o) => s + (+o.amount || 0), 0);
+  have = round2(have);
+  const short = round2(Math.max(0, e.amount - have));
+  const startBal = pot?.balance > 0 ? pot.balance : 0;
+  const perMonth = monthsLeft > 0 ? Math.ceil((e.amount - startBal + earlier.reduce((s, o) => s + (+o.amount || 0), 0)) / monthsLeft) : null;
+  return { pot, have, short, monthsLeft, perMonth: perMonth != null ? Math.max(0, perMonth) : null, onTrack: short <= 0.5 };
+}
+
 /* ---------------- ui state ---------------- */
-const ui = { tab: 'home', month: null, planFilter: 'active', insightsSel: -1, showTable: false };
+const ui = { tab: 'home', month: null, planFilter: 'active', insightsSel: -1, aheadSel: 0, showTable: false };
 
 /* ---------------- render ---------------- */
 function render() {
@@ -126,7 +186,7 @@ function render() {
   const v = $('#view');
   if (!S) { v.innerHTML = welcome(); return; }
   ui.month ??= currentKey();
-  v.innerHTML = { home: homeView, month: monthTab, plan: planView, insights: insightsView }[ui.tab]();
+  v.innerHTML = { home: homeView, month: monthTab, plan: planView, ahead: aheadView, insights: insightsView }[ui.tab]();
 }
 
 function applyTheme() {
@@ -154,10 +214,10 @@ function cycleHeader(k, { pager = false } = {}) {
 }
 
 function incomeBanner(v) {
-  if (v.income > 0) return '';
+  if (v.incomeActual > 0 || v.k > currentKey()) return '';
   const last = lastIncomeBefore(v.k);
   const { start } = cycleRange(v.k);
-  return `<div class="banner"><div class="main"><b>Add your salary</b><br><span class="muted small">Paid ${fmtDay(start)}${last.length ? `. Last time it was ${money(last.reduce((s, i) => s + +i.amount, 0))}` : ''}.</span></div>
+  return `<div class="banner"><div class="main"><b>Add your actual salary</b><br><span class="muted small">${v.projected ? `Using a projected ${money0(v.income)} for now. ` : ''}Paid ${fmtDay(start)}${last.length ? `. Last time it was ${money(last.reduce((s, i) => s + +i.amount, 0))}` : ''}.</span></div>
     <button class="btn" data-act="income">Add</button></div>`;
 }
 
@@ -178,11 +238,11 @@ function homeView() {
   return `${cycleHeader(k)}
   ${incomeBanner(v)}
   <div class="card">
-    <div class="hero-label">Float this month</div>
+    <div class="hero-label">Float this month${v.projected ? ' <span class="tag proj">Projected salary</span>' : ''}</div>
     <div class="hero ${v.float < 0 ? 'neg' : ''}">${money(v.float)}</div>
     <div class="muted small">${v.float < 0 ? 'You have planned more than comes in. Skip or move something to balance it.' : 'Left after everything planned for this pay cycle.'}</div>
     <div class="chips">
-      <span class="chip">In ${money0(v.income)}</span>
+      <span class="chip ${v.projected ? 'proj' : ''}">In ${money0(v.income)}${v.projected ? ' (projected)' : ''}</span>
       <span class="chip">Out ${money0(v.out)}</span>
       <span class="chip">${daysLeft} day${daysLeft === 1 ? '' : 's'} to payday (${fmtShort(next)})</span>
     </div>
@@ -198,6 +258,7 @@ function homeView() {
     <p class="sub">Expenses by category this pay cycle</p>
     ${cats.length ? hbars(cats.slice(0, 7), 'var(--pot-expense)') : '<div class="empty">Nothing planned yet.</div>'}
   </div>
+  ${upcomingCard()}
   <div class="card">
     <div class="row-between"><h2>Paid so far</h2><span class="muted small">${v.paidCount} of ${v.totalCount}</span></div>
     <div class="meter" role="img" aria-label="${v.paidCount} of ${v.totalCount} payments ticked off"><i style="width:${v.totalCount ? v.paidCount / v.totalCount * 100 : 0}%;background:var(--good)"></i></div>
@@ -227,17 +288,20 @@ function lineRow(l) {
   const meta = [];
   if (l.extra) meta.push('<span class="tag blue">One-off</span>');
   else meta.push(`<span>${esc(l.category || KINDS[l.kind])}</span>`);
-  if (l.skip) meta.push('<span class="tag">Skipped this month</span>');
+  if (l.paused) meta.push('<span class="tag">Paused</span>');
+  else if (l.skip) meta.push('<span class="tag">Skipped this month</span>');
   if (l.overridden && !l.skip) meta.push(`<span class="tag warn">Usually ${money(l.base)}</span>`);
   if (l.moved) meta.push(`<span class="tag warn">${money(l.moved)} moved out</span>`);
+  if (l.added) meta.push(`<span class="tag good">+${money(l.added)} moved in</span>`);
   if (!l.extra && l.it.until) meta.push(`<span class="tag">Ends after ${keyShort(l.it.until)}</span>`);
-  const showWas = (l.moved && !l.skip);
-  return `<div class="item ${l.skip ? 'skipped' : ''}" style="padding-right:10px">
-    <button class="check ${l.paid ? 'on' : ''}" data-act="paid" data-id="${l.id}" data-extra="${l.extra ? 1 : ''}" aria-pressed="${l.paid}" aria-label="Mark ${esc(l.name)} paid" ${l.skip ? 'disabled style="opacity:.3"' : ''}>${l.paid ? checkSvg : ''}</button>
+  const off = l.skip || l.paused;
+  const showWas = (l.moved && !off);
+  return `<div class="item ${off ? 'skipped' : ''}" style="padding-right:10px">
+    <button class="check ${l.paid ? 'on' : ''}" data-act="paid" data-id="${l.id}" data-extra="${l.extra ? 1 : ''}" aria-pressed="${l.paid}" aria-label="Mark ${esc(l.name)} paid" ${off ? 'disabled style="opacity:.3"' : ''}>${l.paid ? checkSvg : ''}</button>
     <button class="main" style="background:none;border:0;padding:0;text-align:left" data-act="${l.extra ? 'extra' : 'line'}" data-id="${l.id}">
       <div class="title">${esc(l.name)}</div><div class="meta">${meta.join('')}</div>
     </button>
-    <button class="amt" style="background:none;border:0;padding:0" data-act="${l.extra ? 'extra' : 'line'}" data-id="${l.id}">${money(l.skip ? l.planned : l.effective)}${showWas ? `<s>${money(l.planned)}</s>` : ''}</button>
+    <button class="amt" style="background:none;border:0;padding:0" data-act="${l.extra ? 'extra' : 'line'}" data-id="${l.id}">${money(off ? l.planned : l.effective)}${showWas ? `<s>${money(l.planned)}</s>` : ''}</button>
   </div>`;
 }
 
@@ -251,12 +315,14 @@ function monthTab() {
   const savings = v.lines.filter(l => l.pot === 'save');
   const debts = v.lines.filter(l => l.kind === 'debt');
   const exp = [...v.lines.filter(l => l.kind === 'expense'), ...v.extras.filter(x => x.pot === 'expense')]
-    .sort((a, b) => (a.skip - b.skip) || (b.effective - a.effective));
+    .sort((a, b) => ((a.skip || a.paused) - (b.skip || b.paused)) || (b.effective - a.effective));
   const tot = arr => money(arr.reduce((s, l) => s + l.effective, 0));
-  const incomeRows = v.m.income.map(i => `<button class="item" data-act="income"><span class="dot" style="background:var(--good)"></span><span class="main"><span class="title">${esc(i.name)}</span></span><span class="amt">${money(i.amount)}</span></button>`).join('');
+  const incomeRows = v.projected
+    ? `<button class="item projected" data-act="income"><span class="dot proj-dot"></span><span class="main"><span class="title">Projected salary</span><span class="meta"><span class="tag proj">Projected</span><span>Not received yet · tap to enter actual</span></span></span><span class="amt">${money(v.income)}</span></button>`
+    : v.m.income.map(i => `<button class="item" data-act="income"><span class="dot" style="background:var(--good)"></span><span class="main"><span class="title">${esc(i.name)}</span></span><span class="amt">${money(i.amount)}</span></button>`).join('');
   const moves = v.moves.map(mv => {
-    const from = S.items.find(i => i.id === mv.from);
-    return `<button class="item" data-act="move-del" data-id="${mv.id}"><span class="dot" style="background:var(--pot-${mv.to === 'float' ? 'float' : mv.to})"></span><span class="main"><span class="title">${esc(from?.name || 'Savings')} → ${mv.to === 'float' ? 'Float' : POTS[mv.to].name}</span><span class="meta">${esc(mv.note || 'Redistributed this month')} · tap to undo</span></span><span class="amt">${money(mv.amount)}</span></button>`;
+    const dot = POTS[mv.to] ? `var(--pot-${mv.to})` : mv.to === 'float' ? 'var(--pot-float)' : 'var(--pot-save)';
+    return `<button class="item" data-act="move-del" data-id="${mv.id}"><span class="dot" style="background:${dot}"></span><span class="main"><span class="title">${esc(moveLabel(mv.from))} → ${esc(moveLabel(mv.to))}</span><span class="meta">${esc(mv.note || 'Redistributed this month')} · tap to undo</span></span><span class="amt">${money(mv.amount)}</span></button>`;
   }).join('');
   return `${cycleHeader(k, { pager: true })}
   ${k !== currentKey() ? `<button class="btn ghost" data-act="today">Back to this month</button>` : ''}
@@ -266,15 +332,17 @@ function monthTab() {
     <div class="row-between small" style="margin-top:6px"><span class="muted">In ${money0(v.income)} · Out ${money0(v.out)}</span><span class="muted">${v.paidCount}/${v.totalCount} paid</span></div>
   </div>
   ${section('Income', money(v.income), incomeRows || '', '')}
-  ${section('Expenses', tot(exp), exp.map(lineRow).join(''))}
+  ${v.events.length ? section('Planned for this month', money(v.events.reduce((s, e) => s + +e.amount, 0)), v.events.map(eventRow).join('')) : ''}
+  ${section('Expenses', tot(exp) + (v.big ? ` + ${money0(v.big)} planned` : ''), exp.map(lineRow).join(''))}
   ${debts.length ? section('Debt payments', tot(debts), debts.map(lineRow).join('')) : ''}
   ${section('Savings', tot(savings), savings.map(lineRow).join(''))}
   ${moves ? section('Redistributed', '', moves) : ''}
   ${section('Guilt-free', money(v.planned.guilt), `<button class="item" data-act="guilt"><span class="dot" style="background:var(--pot-guilt)"></span><span class="main"><span class="title">Guilt-free spending</span><span class="meta">Allowance ${money(v.allowance.guilt)}${v.m.guilt == null ? ' · set from your split' : ''}</span></span><span class="amt">${money(v.planned.guilt)}</span></button>`)}
   <div class="btn-row" style="margin-top:16px">
     <button class="btn secondary" data-act="add-extra">+ One-off</button>
-    <button class="btn secondary" data-act="move">Move savings</button>
+    <button class="btn secondary" data-act="move">Move money</button>
   </div>
+  <button class="btn ghost" data-act="add-event" data-month="${k}" style="margin-top:6px">+ Plan a big expense or holiday in ${keyLabel(k).split(' ')[0]}</button>
   <button class="fab" data-act="add-item" aria-label="Add a regular payment">+</button>`;
 }
 
@@ -283,7 +351,8 @@ function planView() {
   const f = ui.planFilter;
   const items = S.items.filter(it => f === 'all' || (f === 'active' ? activeIn(it, k) || it.from > k : !(activeIn(it, k) || it.from > k)));
   const groups = [['expense', 'Expenses'], ['debt', 'Debts'], ['saving', 'Savings']];
-  const subs = S.items.filter(it => it.category === 'Subscriptions' && activeIn(it, k));
+  const subs = S.items.filter(it => it.category === 'Subscriptions' && activeIn(it, k) && !pauseAt(it, k));
+  const pausedSubs = S.items.filter(it => it.category === 'Subscriptions' && activeIn(it, k) && pauseAt(it, k));
   const subTotal = subs.reduce((s, i) => s + i.amount, 0);
   const body = groups.map(([kind, title]) => {
     const list = items.filter(i => i.kind === kind).sort((a, b) => b.amount - a.amount);
@@ -294,13 +363,14 @@ function planView() {
       if (ended) meta.push(`<span class="tag">Ended ${keyShort(it.until)} ${parseKey(it.until).y}</span>`);
       else if (it.until) meta.push(`<span class="tag">Ends after ${keyShort(it.until)}</span>`);
       if (it.from > k) meta.push(`<span class="tag blue">Starts ${keyShort(it.from)}</span>`);
+      const pz = pauseAt(it, k); if (pz) meta.push(`<span class="tag">Paused${pz.until ? ' to ' + keyShort(pz.until) : ''}</span>`);
       if (it.balance != null && it.kind !== 'expense') meta.push(`<span class="tag ${it.kind === 'debt' ? 'warn' : 'good'}">Balance ${money0(it.balance)}</span>`);
       return `<button class="item ${ended ? 'skipped' : ''}" data-act="edit-item" data-id="${it.id}"><span class="main"><span class="title">${esc(it.name)}</span><span class="meta">${meta.join('')}</span></span><span class="amt">${money(it.amount)}</span></button>`;
     }).join(''));
   }).join('');
   return `<div class="cycle-head"><div><h1>Regular payments</h1><div class="dates">Standing orders, direct debits and savings</div></div></div>
     <div class="stat-grid" style="margin:12px 0">
-      <div class="stat"><div class="l">Subscriptions</div><div class="v">${money0(subTotal)}<span class="muted small">/mo</span></div><div class="d">${money0(subTotal * 12)} a year · ${subs.length} active</div></div>
+      <div class="stat"><div class="l">Subscriptions</div><div class="v">${money0(subTotal)}<span class="muted small">/mo</span></div><div class="d">${money0(subTotal * 12)} a year · ${subs.length} active${pausedSubs.length ? `, ${pausedSubs.length} paused` : ''}</div></div>
       <div class="stat"><div class="l">Regulars total</div><div class="v">${money0(S.items.filter(i => activeIn(i, k)).reduce((s, i) => s + i.amount, 0))}<span class="muted small">/mo</span></div><div class="d">${S.items.filter(i => activeIn(i, k)).length} active</div></div>
     </div>
     <div class="filters" role="group" aria-label="Filter">${[['active', 'Active'], ['ended', 'Ended'], ['all', 'All']].map(([id, l]) => `<button data-act="plan-filter" data-f="${id}" aria-pressed="${f === id}">${l}</button>`).join('')}</div>
@@ -319,8 +389,8 @@ function insightsView() {
     { name: 'Guilt-free', color: 'var(--pot-guilt)', values: views.map(v => v.planned.guilt) },
     { name: 'Savings', color: 'var(--pot-save)', values: views.map(v => v.planned.save) },
   ];
-  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null) };
-  const withIncome = views.filter(v => v.income > 0);
+  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null), dashed: views.map(v => v.projected) };
+  const withIncome = views.filter(v => v.incomeActual > 0);
   const avgOut = withIncome.length ? withIncome.reduce((s, v) => s + v.out, 0) / withIncome.length : 0;
   const saved = views.reduce((s, v) => s + v.planned.save, 0);
   const debts = S.items.filter(i => i.kind === 'debt' && (i.balance || 0) > 0);
@@ -337,7 +407,7 @@ function insightsView() {
   });
   return `<div class="cycle-head"><div><h1>Insights</h1><div class="dates">Last 12 pay cycles</div></div></div>
   <div class="stat-grid" style="margin:12px 0">
-    <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with income</div></div>
+    <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with salary entered</div></div>
     <div class="stat"><div class="l">Saved in 12 months</div><div class="v">${money0(saved)}</div><div class="d">planned into savings</div></div>
     <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">${debts.length} balance${debts.length === 1 ? '' : 's'}</div></div>
     <div class="stat"><div class="l">Savings held</div><div class="v">${money0(savingsBal.reduce((s, i) => s + i.balance, 0))}</div><div class="d">balances you've entered</div></div>
@@ -365,6 +435,142 @@ function insightsView() {
   </div>`;
 }
 
+/* ---------------- year ahead ---------------- */
+function eventMeta(e) {
+  const t = EVENT_TYPES[e.type] || EVENT_TYPES.expense;
+  const parts = [`<span class="tag blue">${t.label}</span>`];
+  if (e.category !== t.label) parts.push(`<span>${esc(e.category)}</span>`);
+  parts.push(e.pay === 'pot' ? `<span>From ${esc(potName(e.potId))}</span>` : '<span>From that month\'s budget</span>');
+  return parts.join('');
+}
+function eventRow(e) {
+  return `<button class="item" data-act="event" data-id="${e.id}"><span class="dot" style="background:var(--big)"></span><span class="main"><span class="title">${esc(e.name)}</span><span class="meta">${eventMeta(e)}</span></span><span class="amt">${money(e.amount)}</span></button>`;
+}
+function planCard(e) {
+  const st = planStatus(e);
+  let body = '';
+  if (st) {
+    const pct = e.amount > 0 ? Math.min(100, Math.max(0, st.have / e.amount * 100)) : 0;
+    body = `<div class="meter" role="img" aria-label="${money(st.have)} of ${money(e.amount)} saved by ${keyLabel(e.month)}"><i style="width:${pct}%;background:var(--pot-save)"></i></div>
+      <div class="row-between small"><span class="status ${st.onTrack ? 'ok' : 'bad'}">${st.onTrack ? '✓ On track' : `▼ ${money0(st.short)} short`}</span><span class="muted">${money0(st.have)} of ${money0(e.amount)} by then</span></div>
+      ${!st.onTrack && st.perMonth ? `<div class="row-between" style="margin-top:10px"><span class="small">Save <b>${money0(st.perMonth)}/month</b> into ${esc(st.pot?.name || 'the pot')} for ${st.monthsLeft} month${st.monthsLeft === 1 ? '' : 's'}</span><button class="btn secondary" style="min-height:36px;padding:8px 12px" data-act="event-fund" data-id="${e.id}">Set it up</button></div>` : ''}
+      ${!st.onTrack && !st.perMonth ? '<p class="sub" style="margin:8px 0 0">This is due this month. Move money into the pot from the Budget tab.</p>' : ''}`;
+  } else {
+    body = `<p class="sub" style="margin:4px 0 0">Comes out of ${keyLabel(e.month)}'s budget, so it shows as a spike that month.</p>`;
+  }
+  return `<div class="card plan"><button class="plan-head" data-act="event" data-id="${e.id}">
+      <span><span class="tiny muted">${keyLabel(e.month)}</span><br><b>${esc(e.name)}</b></span><span class="num" style="font-weight:650">${money0(e.amount)}</span></button>
+    <div class="meta" style="display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 8px;font-size:12.5px;color:var(--ink-2)">${eventMeta(e)}</div>${body}</div>`;
+}
+function upcomingCard() {
+  const cur = currentKey();
+  const ev = S.events.filter(e => e.month >= cur).sort((a, b) => a.month.localeCompare(b.month)).slice(0, 3);
+  return `<div class="card"><div class="row-between"><h2>Coming up</h2><button class="btn ghost" data-act="tab" data-tab="ahead">Year ahead</button></div>
+    ${ev.length ? `<div class="list" style="box-shadow:none;margin-top:8px">${ev.map(e => {
+      const st = planStatus(e);
+      return `<button class="item" data-act="event" data-id="${e.id}"><span class="dot" style="background:var(--big)"></span><span class="main"><span class="title">${esc(e.name)}</span><span class="meta"><span>${keyLabel(e.month)}</span>${st ? `<span class="status ${st.onTrack ? 'ok' : 'bad'}">${st.onTrack ? '✓ On track' : `▼ ${money0(st.short)} short`}</span>` : ''}</span></span><span class="amt">${money0(e.amount)}</span></button>`;
+    }).join('')}</div>` : `<p class="sub" style="margin:4px 0 0">Plan holidays and big costs so you can save for them in advance.</p><button class="btn secondary block" data-act="add-event">+ Plan something</button>`}
+  </div>`;
+}
+
+/** Explain why a month's outgoings differ from a typical month. */
+function monthReasons(v, typical) {
+  const r = [];
+  for (const e of v.events) r.push({ text: `${e.name}${e.pay === 'pot' ? ` (from ${potName(e.potId)})` : ''}`, amount: e.pay === 'month' ? +e.amount : 0, ev: e });
+  for (const x of v.extras) r.push({ text: `${x.name} (one-off)`, amount: x.amount });
+  for (const l of v.lines) {
+    if (l.overridden && !l.skip && !l.paused) r.push({ text: l.kind === 'saving' ? `Saving ${money0(l.planned)} into ${l.name}` : `${l.name} changed to ${money0(l.planned)}`, amount: l.planned - l.base });
+    if (l.paused && l.base) r.push({ text: `${l.name} paused`, amount: -l.base });
+    if (l.added) r.push({ text: `${money0(l.added)} moved into ${l.name}`, amount: l.added });
+    if (l.it.from === v.k && v.k !== currentKey()) r.push({ text: `${l.name} starts`, amount: l.effective });
+  }
+  for (const it of S.items) if (it.until && addMonths(it.until, 1) === v.k) r.push({ text: `${it.name} has ended`, amount: -it.amount });
+  if (Math.abs(v.out - typical) > 1 && !r.length) r.push({ text: 'Mixed small changes', amount: v.out - typical });
+  return r;
+}
+
+function aheadView() {
+  const cur = currentKey();
+  const keys = Array.from({ length: 12 }, (_, i) => addMonths(cur, i));
+  const views = keys.map(monthView);
+  const sel = ui.aheadSel >= 0 && ui.aheadSel < 12 ? ui.aheadSel : 0;
+  const outs = views.map(v => v.out).slice().sort((a, b) => a - b);
+  const typical = outs[Math.floor(outs.length / 2)];
+  const series = [
+    { name: 'Expenses', color: 'var(--pot-expense)', values: views.map(v => round2(v.planned.expense - v.big)) },
+    { name: 'Guilt-free', color: 'var(--pot-guilt)', values: views.map(v => v.planned.guilt) },
+    { name: 'Savings', color: 'var(--pot-save)', values: views.map(v => v.planned.save) },
+    { name: 'Planned big costs', color: 'var(--big)', values: views.map(v => v.big) },
+  ];
+  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null), dashed: views.map(v => v.projected) };
+  // Label the three biggest spikes with what's causing them.
+  const spikes = views.map((v, i) => ({ i, v, over: v.out - typical })).filter(s => s.over > 50 || s.v.events.length).sort((a, b) => b.over - a.over);
+  const notes = spikes.slice(0, 3).map(s => {
+    const why = s.v.events[0]?.name || monthReasons(s.v, typical).sort((a, b) => b.amount - a.amount)[0]?.text || '';
+    return { i: s.i, text: why.length > 12 ? why.slice(0, 11) + '…' : why };
+  }).filter(n => n.text);
+  const sv = views[sel];
+  const reasons = monthReasons(sv, typical);
+  const lowest = views.reduce((a, b) => (b.float < a.float ? b : a));
+  const projIncome = views.reduce((s, v) => s + v.income, 0);
+  const bigTotal = S.events.filter(e => e.month >= cur && e.month <= keys[11]).reduce((s, e) => s + +e.amount, 0);
+  const plans = S.events.filter(e => e.month >= cur).sort((a, b) => a.month.localeCompare(b.month));
+  const past = S.events.filter(e => e.month < cur);
+  const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Out</th><th>Big</th><th>Float</th></tr></thead><tbody>${views.map(v => `<tr><td>${keyShort(v.k)}${v.projected ? '*' : ''}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.out)}</td><td class="num">${money0(v.big)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table><p class="tiny muted">* projected salary</p>`;
+  return `<div class="cycle-head"><div><h1>Year ahead</h1><div class="dates">${keyLabel(keys[0])} to ${keyLabel(keys[11])}</div></div></div>
+  <div class="stat-grid" style="margin:12px 0">
+    <div class="stat"><div class="l">Income, 12 months</div><div class="v">${money0(projIncome)}</div><div class="d">${views.filter(v => v.projected).length} month${views.filter(v => v.projected).length === 1 ? '' : 's'} projected at ${money0(notionalIncome())}</div></div>
+    <div class="stat"><div class="l">Planned big costs</div><div class="v">${money0(bigTotal)}</div><div class="d">${plans.length} plan${plans.length === 1 ? '' : 's'} coming up</div></div>
+    <div class="stat"><div class="l">Tightest month</div><div class="v" style="${lowest.float < 0 ? 'color:var(--critical-ink)' : ''}">${money0(lowest.float)}</div><div class="d">float in ${keyLabel(lowest.k)}</div></div>
+    <div class="stat"><div class="l">Typical month out</div><div class="v">${money0(typical)}</div><div class="d">middle of the next 12</div></div>
+  </div>
+  <div class="card">
+    <div class="row-between"><h2>Outgoings by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
+    <p class="sub">Spikes are labelled. Dashed income means projected salary. Tap a month to see what's in it.</p>
+    ${ui.showTable ? table : stackedColumns({ labels: keys.map(keyShort), series, line, selected: sel, onSelectAttr: 'data-ahead', notes, height: 240 })}
+    <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key line" style="background:var(--ink)"></i>Income</span></div>
+  </div>
+  <div class="card">
+    <div class="row-between"><h2>${keyLabel(sv.k)}</h2><button class="btn ghost" data-act="goto-month" data-k="${sv.k}">Open month</button></div>
+    <p class="sub">Out ${money0(sv.out)} · float ${money0(sv.float)}${sv.projected ? ' · projected salary' : ''}</p>
+    ${reasons.length ? `<div class="reasons">${reasons.map(r => `<div class="row-between small" style="padding:6px 0;border-top:1px solid var(--grid)"><span>${esc(r.text)}</span><span class="num">${r.amount ? (r.amount > 0 ? '+' : '−') + money0(Math.abs(r.amount)) : ''}</span></div>`).join('')}</div>` : '<p class="small muted" style="margin:0">A typical month, nothing unusual planned.</p>'}
+    <button class="btn secondary block" style="margin-top:12px" data-act="add-event" data-month="${sv.k}">+ Plan something in ${LONG[parseKey(sv.k).m]}</button>
+  </div>
+  <div class="section-title"><h3>Your plans</h3><span class="total">${money0(plans.reduce((s, e) => s + +e.amount, 0))}</span></div>
+  ${plans.length ? plans.map(planCard).join('') : '<div class="card empty">Nothing planned yet. Add a holiday, Christmas, a car bill or anything else big that you know is coming.</div>'}
+  ${past.length ? `<div class="section-title"><h3>Past plans</h3><span></span></div><div class="list">${past.map(eventRow).join('')}</div>` : ''}
+  <button class="fab" data-act="add-event" aria-label="Plan a big expense">+</button>`;
+}
+
+function eventSheet(id, month) {
+  const cur = currentKey();
+  const e = id ? S.events.find(x => x.id === id) : { type: 'holiday', name: '', month: month || addMonths(cur, 3), amount: '', category: 'Holiday', pay: 'pot', potId: savingPots().find(p => /holiday/i.test(p.name))?.id };
+  if (!e) return;
+  const months = Array.from({ length: 24 }, (_, i) => addMonths(cur, i));
+  if (!months.includes(e.month)) months.unshift(e.month);
+  const pots = savingPots().filter(p => !p.until || p.until >= cur);
+  openSheet(`<h2>${id ? 'Edit plan' : 'Plan ahead'}</h2>
+    <p class="sub">Something big you know is coming. Pay for it from that month's budget, or save into a pot beforehand.</p>
+    <form data-form="event" data-id="${id || ''}">
+      <div class="seg-choice" role="group" aria-label="Type">${Object.entries(EVENT_TYPES).map(([k, t]) => `<button type="button" data-act="event-type" data-type="${k}" aria-pressed="${e.type === k}">${t.label}</button>`).join('')}</div>
+      <input type="hidden" name="type" value="${e.type}">
+      <label class="field"><span>What is it</span><input name="name" required value="${esc(e.name)}" placeholder="${e.type === 'holiday' ? 'e.g. Spain in August' : e.type === 'fund' ? 'e.g. Christmas presents' : 'e.g. Car service on credit card'}" autocomplete="off"></label>
+      <label class="field"><span>When</span><select name="month">${months.map(k => `<option value="${k}" ${k === e.month ? 'selected' : ''}>${keyLabel(k)}</option>`).join('')}</select></label>
+      ${moneyField('amount', 'Roughly how much', e.amount, 'required')}
+      <label class="field"><span>Category</span><select name="category">${CATEGORIES.map(c => `<option ${c === e.category ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
+      <label class="field"><span>How will you pay</span><select name="pay">
+        <option value="pot" ${e.pay === 'pot' ? 'selected' : ''}>From a savings pot I'll build up first</option>
+        <option value="month" ${e.pay === 'month' ? 'selected' : ''}>From that month's budget</option></select></label>
+      <label class="field pot-field" ${e.pay === 'pot' ? '' : 'hidden'}><span>Which pot</span><select name="potId">
+        ${pots.map(p => `<option value="${p.id}" ${p.id === e.potId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+        <option value="__new" ${!e.potId ? 'selected' : ''}>A new pot…</option></select></label>
+      <label class="field newpot-field" ${e.pay === 'pot' && !e.potId ? '' : 'hidden'}><span>New pot name</span><input name="newPot" placeholder="e.g. Christmas fund"></label>
+      <label class="field"><span>Note</span><input name="note" value="${esc(e.note || '')}" autocomplete="off"></label>
+      <button class="btn block" type="submit">${id ? 'Save plan' : 'Add plan'}</button>
+    </form>
+    ${id ? `<div class="action-list"><button class="btn danger" data-act="event-del" data-id="${id}">Remove plan</button></div>` : ''}`);
+}
+
 /* ---------------- sheets ---------------- */
 function openSheet(html) {
   const sh = $('#sheet');
@@ -388,8 +594,10 @@ function lineSheet(id) {
       <div class="btn-row"><button class="btn" type="submit">Save for this month</button>${l.overridden ? `<button class="btn secondary" type="button" data-act="line-reset" data-id="${id}">Use usual</button>` : ''}</div>
     </form>
     <div class="action-list">
-      <button class="btn secondary" data-act="line-skip" data-id="${id}">${l.skip ? 'Include it this month again' : 'Skip this month only'}</button>
-      ${it.kind === 'saving' && !l.skip ? `<button class="btn secondary" data-act="move" data-id="${id}">Move some into spending</button>` : ''}
+      ${l.paused ? `<button class="btn" data-act="resume" data-id="${id}">Resume from ${keyLabel(ui.month)}</button>`
+        : `<button class="btn secondary" data-act="line-skip" data-id="${id}">${l.skip ? 'Include it this month again' : 'Skip this month only'}</button>
+      <button class="btn secondary" data-act="pause" data-id="${id}">Pause from ${keyLabel(ui.month)} until I resume</button>`}
+      ${it.kind === 'saving' && !l.skip && !l.paused ? `<button class="btn secondary" data-act="move" data-id="${id}">Move money in or out of this pot</button>` : ''}
       <button class="btn secondary" data-act="edit-item" data-id="${id}">Edit the regular payment</button>
       <button class="btn secondary" data-act="stop" data-id="${id}">Stop it after ${keyLabel(addMonths(ui.month, -1)).split(' ')[0]} (cancel from this month)</button>
       <button class="btn danger" data-act="delete-item" data-id="${id}">Delete from every month</button>
@@ -444,17 +652,28 @@ function guiltSheet() {
     <div class="btn-row"><button class="btn" type="submit">Save</button><button class="btn secondary" type="button" data-act="guilt-reset">Use allowance</button></div></form>`);
 }
 
-function moveSheet(fromId) {
+function moveSheet(potId) {
   const v = monthView(ui.month);
-  const savings = v.lines.filter(l => l.pot === 'save' && !l.skip && l.effective > 0);
-  if (!savings.length) { toast('No savings going out this month to move'); return; }
-  openSheet(`<h2>Move savings into spending</h2>
-    <p class="sub">Take some of a standing order for ${keyLabel(ui.month)} and use it elsewhere. Only this month changes.</p>
+  const pots = v.lines.filter(l => l.pot === 'save' && !l.skip && !l.paused);
+  const sources = pots.filter(l => l.effective > 0);
+  const pot = pots.find(l => l.id === potId);
+  // Opening from an empty pot (like Holiday Expenses) means "move money in"; otherwise default to moving out of it.
+  const defFrom = pot && pot.effective > 0 ? pot.id : 'float';
+  const defTo = pot && pot.effective <= 0 ? pot.id : 'expense';
+  const opt = (val, label, sel) => `<option value="${val}" ${val === sel ? 'selected' : ''}>${esc(label)}</option>`;
+  openSheet(`<h2>Move money</h2>
+    <p class="sub">Redistribute between savings pots, your float and your spending for ${keyLabel(ui.month)}. Only this month changes.</p>
     <form data-form="move">
-      <label class="field"><span>From</span><select name="from">${savings.map(l => `<option value="${l.id}" ${l.id === fromId ? 'selected' : ''}>${esc(l.name)} (${money(l.effective)})</option>`).join('')}</select></label>
+      <label class="field"><span>From</span><select name="from">
+        ${opt('float', `Float (${money(v.float)} spare)`, defFrom)}
+        ${sources.map(l => opt(l.id, `${l.name} (${money(l.effective)} going in)`, defFrom)).join('')}
+      </select></label>
       ${moneyField('amount', 'How much', '', 'required')}
-      <label class="field"><span>Into</span><select name="to"><option value="expense">Expenses</option><option value="guilt">Guilt-free</option><option value="float">Float (keep it spare)</option></select></label>
-      <label class="field"><span>Reason (optional)</span><input name="note" placeholder="e.g. Car repair"></label>
+      <label class="field"><span>Into</span><select name="to">
+        ${opt('expense', 'Expenses', defTo)}${opt('guilt', 'Guilt-free', defTo)}${opt('float', 'Float (keep it spare)', defTo)}
+        <optgroup label="Savings pots">${pots.map(l => opt(l.id, l.name, defTo)).join('')}</optgroup>
+      </select></label>
+      <label class="field"><span>Reason (optional)</span><input name="note" placeholder="e.g. Saving for Spain"></label>
       <button class="btn block" type="submit">Move it</button>
     </form>`);
 }
@@ -483,6 +702,7 @@ function settingsSheet() {
         <option value="before" ${s.weekendRule === 'before' ? 'selected' : ''}>Paid the Friday before</option>
         <option value="after" ${s.weekendRule === 'after' ? 'selected' : ''}>Paid the Monday after</option>
         <option value="none" ${s.weekendRule === 'none' ? 'selected' : ''}>Paid on the day</option></select></label>
+      ${moneyField('notional', `Projected monthly salary (used until the real one is entered${S && S.settings.notional == null ? `, currently your last salary ${money(notionalIncome())}` : ''})`, s.notional ?? '', 'data-nofocus="1" placeholder="Use my last salary"')}
       <span class="muted small">Income split (%)</span>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
         <label class="field"><span>Expenses</span><input name="se" type="number" min="0" max="100" inputmode="numeric" value="${s.split.expense}"></label>
@@ -561,6 +781,48 @@ const handlers = {
   'guilt-reset': () => { ensureMonth(ui.month).guilt = null; commit('Guilt-free set from your split'); },
   line: el => lineSheet(el.dataset.id),
   'line-reset': el => { setOv(ui.month, el.dataset.id, { amount: undefined }); commit('Back to the usual amount'); },
+  pause: el => {
+    const it = S.items.find(i => i.id === el.dataset.id);
+    snapshot(); it.pauses = (it.pauses || []).filter(p => p.from < ui.month && (!p.until || p.until < ui.month));
+    it.pauses.push({ from: ui.month, until: null });
+    commit(`${it.name} paused from ${keyLabel(ui.month)}`, true);
+  },
+  resume: el => {
+    const it = S.items.find(i => i.id === el.dataset.id);
+    const pz = pauseAt(it, ui.month); if (!pz) return;
+    snapshot();
+    if (pz.from >= ui.month) it.pauses = it.pauses.filter(p => p !== pz); else pz.until = addMonths(ui.month, -1);
+    commit(`${it.name} resumes in ${keyLabel(ui.month)}`, true);
+  },
+  'add-event': el => eventSheet(null, el.dataset.month),
+  event: el => eventSheet(el.dataset.id),
+  'event-del': el => { snapshot(); S.events = S.events.filter(e => e.id !== el.dataset.id); commit('Plan removed', true); },
+  'event-type': el => {
+    const f = el.closest('form'); const t = EVENT_TYPES[el.dataset.type];
+    const F = f.elements;
+    F.type.value = el.dataset.type;
+    f.querySelectorAll('[data-act=event-type]').forEach(b => b.setAttribute('aria-pressed', b === el));
+    F.category.value = t.category; F.pay.value = t.pay;
+    F.name.placeholder = { holiday: 'e.g. Spain in August', fund: 'e.g. Christmas presents', expense: 'e.g. Car service on credit card' }[el.dataset.type];
+    if (el.dataset.type === 'holiday') { const h = savingPots().find(p => /holiday/i.test(p.name)); if (h) F.potId.value = h.id; }
+    if (el.dataset.type === 'fund') F.potId.value = '__new';
+    syncEventForm(f);
+  },
+  'event-fund': el => {
+    const e = S.events.find(x => x.id === el.dataset.id); const st = planStatus(e); if (!st?.pot || !st.perMonth) return;
+    const cur = addMonths(currentKey(), 1); snapshot();
+    const pot = st.pot;
+    if (pot.from > cur) pot.from = cur;
+    // Save the extra each month from now until the month before the plan, without changing other months.
+    for (let k = cur; k < e.month; k = addMonths(k, 1)) {
+      const base = monthView(k).lines.find(l => l.id === pot.id);
+      if (!activeIn(pot, k)) continue;
+      const have = base ? base.planned : 0;
+      setOv(k, pot.id, { amount: round2(Math.max(have, st.perMonth)), skip: undefined });
+    }
+    commit(`${money0(st.perMonth)}/month going into ${pot.name} until ${keyLabel(addMonths(e.month, -1))}`, true);
+  },
+  'goto-month': el => { ui.tab = 'month'; ui.month = el.dataset.k; render(); scrollTo(0, 0); },
   'line-skip': el => {
     const v = monthView(ui.month); const l = v.lines.find(x => x.id === el.dataset.id);
     snapshot(); setOv(ui.month, l.id, { skip: !l.skip, paid: undefined });
@@ -618,17 +880,38 @@ const forms = {
   },
   guilt: (f, fd) => { ensureMonth(ui.month).guilt = num(fd.get('amount')); commit('Saved'); },
   move: (f, fd) => {
-    const v = monthView(ui.month); const from = fd.get('from'); const amount = num(fd.get('amount'));
-    const l = v.lines.find(x => x.id === from);
+    const v = monthView(ui.month); const from = fd.get('from'); const to = fd.get('to'); const amount = num(fd.get('amount'));
     if (!(amount > 0)) return toast('Enter an amount');
-    if (amount > l.effective) return toast(`Only ${money(l.effective)} is going into ${l.name} this month`);
-    snapshot(); ensureMonth(ui.month).moves.push({ id: uid(), from, to: fd.get('to'), amount, note: fd.get('note').trim() });
-    commit(`${money(amount)} moved from ${l.name}`, true);
+    if (from === to) return toast('Pick two different places');
+    if (from !== 'float') {
+      const l = v.lines.find(x => x.id === from);
+      if (amount > l.effective) return toast(`Only ${money(l.effective)} is going into ${l.name} this month`);
+    }
+    snapshot(); ensureMonth(ui.month).moves.push({ id: uid(), from, to, amount, note: fd.get('note').trim() });
+    commit(`${money(amount)} moved from ${moveLabel(from)} to ${moveLabel(to)}`, true);
   },
   extra: (f, fd) => {
     const m = ensureMonth(ui.month); const data = { name: fd.get('name').trim(), amount: num(fd.get('amount')), pot: fd.get('pot'), category: fd.get('category') };
     if (f.dataset.id) Object.assign(m.extras.find(x => x.id === f.dataset.id), data); else m.extras.push({ id: uid(), ...data });
     commit('Saved');
+  },
+  event: (f, fd) => {
+    const id = f.dataset.id; const pay = fd.get('pay');
+    const data = { type: fd.get('type'), name: fd.get('name').trim(), month: fd.get('month'), amount: num(fd.get('amount')), category: fd.get('category'), pay, note: fd.get('note').trim() || undefined };
+    if (!(data.amount > 0)) return toast('Enter roughly how much');
+    snapshot();
+    if (pay === 'pot') {
+      let potId = fd.get('potId');
+      if (potId === '__new' || !potId) {
+        const name = (fd.get('newPot') || '').trim() || `${data.name} fund`;
+        potId = uid();
+        S.items.push({ id: potId, name, kind: 'saving', category: 'Savings', amount: 0, from: currentKey(), until: null, pauses: [] });
+      }
+      data.potId = potId;
+    }
+    if (id) Object.assign(S.events.find(e => e.id === id), data); else S.events.push({ id: uid(), ...data });
+    const st = planStatus(S.events.find(e => e.name === data.name && e.month === data.month));
+    commit(id ? 'Plan saved' : st && !st.onTrack && st.perMonth ? `Added. Save ${money0(st.perMonth)}/month to be ready` : 'Plan added', true);
   },
   goal: (f, fd) => { S.goals.push({ id: uid(), text: fd.get('text').trim(), done: false }); commit('Goal added'); },
   settings: (f, fd) => {
@@ -636,7 +919,8 @@ const forms = {
     if (split.expense + split.guilt + split.save !== 100) return toast(`Your split adds up to ${split.expense + split.guilt + split.save}%, it needs to be 100%`);
     const payday = Math.min(31, Math.max(1, parseInt(fd.get('payday')) || 24));
     if (!S) S = normalise({ items: [], months: {}, goals: [] });
-    Object.assign(S.settings, { payday, weekendRule: fd.get('weekendRule'), split, theme: fd.get('theme') });
+    const nv = String(fd.get('notional')).trim();
+    Object.assign(S.settings, { payday, weekendRule: fd.get('weekendRule'), split, theme: fd.get('theme'), notional: nv === '' ? null : num(nv) });
     ui.month = null; commit('Settings saved');
   },
 };
@@ -646,6 +930,8 @@ document.addEventListener('click', e => {
   if (el) { e.preventDefault(); handlers[el.dataset.act]?.(el); return; }
   const tab = e.target.closest('#tabbar button');
   if (tab) { ui.tab = tab.dataset.tab; if (ui.tab === 'month') ui.month = ui.month || currentKey(); render(); scrollTo(0, 0); return; }
+  const ac = e.target.closest('[data-ahead]');
+  if (ac) { ui.aheadSel = +ac.dataset.ahead; render(); return; }
   const col = e.target.closest('[data-col]');
   if (col) { ui.insightsSel = +col.dataset.col; render(); }
 });
@@ -654,6 +940,12 @@ document.addEventListener('submit', e => {
   e.preventDefault(); forms[f.dataset.form]?.(f, new FormData(f));
 });
 $('#scrim').addEventListener('click', closeSheet);
+function syncEventForm(f) {
+  const pot = f.elements.pay.value === 'pot';
+  f.querySelector('.pot-field').hidden = !pot;
+  f.querySelector('.newpot-field').hidden = !(pot && f.elements.potId.value === '__new');
+}
+document.addEventListener('change', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#sheet').hidden) closeSheet(); });
 $('#settingsBtn').addEventListener('click', settingsSheet);
 
@@ -675,6 +967,7 @@ addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 navigator.storage?.persist?.();
 
+S = load();
 // exposed for tests
 window.__budget = { monthView, currentKey, cycleRange, get state() { return S; } };
 render();

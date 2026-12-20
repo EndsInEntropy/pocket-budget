@@ -50,8 +50,8 @@ const topRounded = (x, y, w, h, r) => {
  * Stacked columns with an optional line series on the same axis.
  * series: [{name, color, values[]}], line: {name, color, values[]}
  */
-export function stackedColumns({ labels, series, line, height = 220, selected = -1, onSelectAttr = 'data-col' }) {
-  const W = 340, H = height, padL = 40, padR = 6, padT = 12, padB = 24;
+export function stackedColumns({ labels, series, line, height = 220, selected = -1, onSelectAttr = 'data-col', notes = [] }) {
+  const W = 340, H = height, padL = 40, padR = 6, padT = notes.length ? 28 : 12, padB = 24;
   const n = labels.length;
   const totals = labels.map((_, i) => series.reduce((s, se) => s + Math.max(0, se.values[i] || 0), 0));
   const ymax = niceMax(Math.max(...totals, ...(line ? line.values.map(v => v || 0) : [0])));
@@ -82,14 +82,26 @@ export function stackedColumns({ labels, series, line, height = 220, selected = 
   });
   if (line) {
     const pts = line.values.map((v, i) => v == null ? null : [padL + band * i + band / 2, y(v)]);
-    let d = '', pen = false;
-    pts.forEach(p => { if (!p) { pen = false; return; } d += (pen ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1); pen = true; });
-    out += `<path d="${d}" fill="none" stroke="${line.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-    pts.forEach(p => p && (out += `<circle cx="${p[0]}" cy="${p[1]}" r="4" fill="${line.color}" stroke="var(--surface)" stroke-width="2"/>`));
+    // Draw segment by segment so projected stretches can be dashed.
+    for (let i = 1; i < pts.length; i++) {
+      if (!pts[i] || !pts[i - 1]) continue;
+      const dashed = line.dashed && (line.dashed[i] || line.dashed[i - 1]);
+      out += `<line x1="${pts[i - 1][0]}" y1="${pts[i - 1][1]}" x2="${pts[i][0]}" y2="${pts[i][1]}" stroke="${line.color}" stroke-width="2" stroke-linecap="round" ${dashed ? 'stroke-dasharray="4 4"' : ''}/>`;
+    }
+    pts.forEach((p, i) => p && (out += line.dashed && line.dashed[i]
+      ? `<circle cx="${p[0]}" cy="${p[1]}" r="4" fill="var(--surface)" stroke="${line.color}" stroke-width="2"/>`
+      : `<circle cx="${p[0]}" cy="${p[1]}" r="4" fill="${line.color}" stroke="var(--surface)" stroke-width="2"/>`));
+  }
+  for (const n of notes) {
+    const cx = padL + band * n.i + band / 2;
+    const top = y(totals[n.i]);
+    const ty = Math.max(10, Math.min(top - 6, (line && line.values[n.i] != null ? y(line.values[n.i]) - 8 : top - 6)));
+    const anchor = n.i === 0 ? "start" : n.i === labels.length - 1 ? "end" : "middle";
+    out += `<text class="label" x="${anchor === 'start' ? cx - bw / 2 : anchor === 'end' ? cx + bw / 2 : cx}" y="${ty}" text-anchor="${anchor}" style="font-weight:600">${esc(n.text)}</text>`;
   }
   labels.forEach((lab, i) => {
     const rows = series.map(se => `<span class="tk" style="background:${se.color}"></span>${esc(se.name)} ${money0(se.values[i] || 0)}`);
-    if (line && line.values[i] != null) rows.unshift(`<span class="tk" style="background:${line.color};height:2px"></span>${esc(line.name)} ${money0(line.values[i])}`);
+    if (line && line.values[i] != null) rows.unshift(`<span class="tk" style="background:${line.color};height:2px"></span>${esc(line.name)} ${money0(line.values[i])}${line.dashed && line.dashed[i] ? ' (projected)' : ''}`);
     const tip = `<b>${esc(lab)}</b><br>${rows.join('<br>')}`;
     out += `<rect class="hit" x="${padL + band * i}" y="${padT}" width="${band}" height="${ih + padB}" data-tip="${esc(tip)}" ${onSelectAttr}="${i}" tabindex="0"/>`;
   });
