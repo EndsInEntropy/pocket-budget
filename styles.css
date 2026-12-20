@@ -215,3 +215,5 @@ table.data th { color: var(--ink-2); font-weight: 500; }
 .proj-dot { border: 2px dashed var(--good); background: none !important; }
 .plan-head { display: flex; justify-content: space-between; align-items: flex-start; width: 100%; background: none; border: 0; padding: 0; text-align: left; font-size: 15px; }
 .card.plan .meter { margin-top: 4px; }
+.toggle { display: flex; gap: 12px; align-items: flex-start; padding: 12px; border-radius: 12px; background: var(--surface-2); margin: 12px 0; font-size: 14.5px; }
+.toggle input { width: 22px; height: 22px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }

@@ -175,6 +175,42 @@ function planStatus(e) {
   return { pot, have, short, monthsLeft, perMonth: perMonth != null ? Math.max(0, perMonth) : null, onTrack: short <= 0.5 };
 }
 
+/** Remove a plan's monthly transfers. */
+function clearFunding(e) {
+  for (const m of Object.values(S.months)) m.moves = m.moves.filter(mv => mv.planId !== e.id);
+}
+/**
+ * Set up monthly transfers into a plan's pot, from the float or another savings pot,
+ * every pay cycle from next month until the month before the plan.
+ * Returns how much short the plan still is (e.g. the source pot doesn't put in enough).
+ */
+function applyFunding(e) {
+  clearFunding(e);
+  if (e.pay !== 'pot' || !e.autoFund) return 0;
+  const st = planStatus(e);
+  if (!st || st.onTrack || !st.perMonth) return 0;
+  let shortfall = 0;
+  const pot = S.items.find(i => i.id === e.potId);
+  for (let k = addMonths(currentKey(), 1); k < e.month; k = addMonths(k, 1)) {
+    if (pot && !activeIn(pot, k)) { if (pot.from > k) pot.from = k; else continue; }
+    let amount = st.perMonth;
+    if (e.fundFrom && e.fundFrom !== 'float') {
+      const src = monthView(k).lines.find(l => l.id === e.fundFrom);
+      const avail = src && !src.skip && !src.paused ? src.effective : 0;
+      shortfall += Math.max(0, amount - avail);
+      amount = round2(Math.min(amount, avail));
+    }
+    if (amount > 0) ensureMonth(k).moves.push({ id: uid(), from: e.fundFrom || 'float', to: e.potId, amount, note: `For ${e.name}`, planId: e.id });
+  }
+  return round2(shortfall);
+}
+/** Monthly amount a plan's transfers are moving, for display. */
+function fundingInfo(e) {
+  const mv = Object.entries(S.months).flatMap(([k, m]) => m.moves.filter(x => x.planId === e.id).map(x => ({ k, ...x })));
+  if (!mv.length) return null;
+  return { perMonth: Math.max(...mv.map(x => x.amount)), from: mv[0].from, months: mv.length, last: mv.map(x => x.k).sort().at(-1) };
+}
+
 /* ---------------- ui state ---------------- */
 const ui = { tab: 'home', month: null, planFilter: 'active', insightsSel: -1, aheadSel: 0, showTable: false };
 
@@ -449,11 +485,14 @@ function eventRow(e) {
 function planCard(e) {
   const st = planStatus(e);
   let body = '';
+  const fi = fundingInfo(e);
   if (st) {
     const pct = e.amount > 0 ? Math.min(100, Math.max(0, st.have / e.amount * 100)) : 0;
     body = `<div class="meter" role="img" aria-label="${money(st.have)} of ${money(e.amount)} saved by ${keyLabel(e.month)}"><i style="width:${pct}%;background:var(--pot-save)"></i></div>
       <div class="row-between small"><span class="status ${st.onTrack ? 'ok' : 'bad'}">${st.onTrack ? '✓ On track' : `▼ ${money0(st.short)} short`}</span><span class="muted">${money0(st.have)} of ${money0(e.amount)} by then</span></div>
-      ${!st.onTrack && st.perMonth ? `<div class="row-between" style="margin-top:10px"><span class="small">Save <b>${money0(st.perMonth)}/month</b> into ${esc(st.pot?.name || 'the pot')} for ${st.monthsLeft} month${st.monthsLeft === 1 ? '' : 's'}</span><button class="btn secondary" style="min-height:36px;padding:8px 12px" data-act="event-fund" data-id="${e.id}">Set it up</button></div>` : ''}
+      ${fi ? `<p class="small" style="margin:8px 0 0">↻ ${money0(fi.perMonth)}/month from ${esc(moveLabel(fi.from))} until ${keyLabel(fi.last)}</p>` : ''}
+      ${!st.onTrack && fi ? `<p class="sub" style="margin:6px 0 0">${esc(moveLabel(fi.from))} doesn't cover all of it. Tap the plan to take the money from somewhere else.</p>` : ''}
+      ${!st.onTrack && st.perMonth && !fi ? `<div class="row-between" style="margin-top:10px"><span class="small">Save <b>${money0(st.perMonth)}/month</b> into ${esc(st.pot?.name || 'the pot')} for ${st.monthsLeft} month${st.monthsLeft === 1 ? '' : 's'}</span><button class="btn secondary" style="min-height:36px;padding:8px 12px" data-act="event-fund" data-id="${e.id}">Set it up</button></div>` : ''}
       ${!st.onTrack && !st.perMonth ? '<p class="sub" style="margin:8px 0 0">This is due this month. Move money into the pot from the Budget tab.</p>' : ''}`;
   } else {
     body = `<p class="sub" style="margin:4px 0 0">Comes out of ${keyLabel(e.month)}'s budget, so it shows as a spike that month.</p>`;
@@ -542,7 +581,7 @@ function aheadView() {
   <button class="fab" data-act="add-event" aria-label="Plan a big expense">+</button>`;
 }
 
-function eventSheet(id, month) {
+function eventSheet(id, month, { fundNow = false } = {}) {
   const cur = currentKey();
   const e = id ? S.events.find(x => x.id === id) : { type: 'holiday', name: '', month: month || addMonths(cur, 3), amount: '', category: 'Holiday', pay: 'pot', potId: savingPots().find(p => /holiday/i.test(p.name))?.id };
   if (!e) return;
@@ -565,10 +604,19 @@ function eventSheet(id, month) {
         ${pots.map(p => `<option value="${p.id}" ${p.id === e.potId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
         <option value="__new" ${!e.potId ? 'selected' : ''}>A new pot…</option></select></label>
       <label class="field newpot-field" ${e.pay === 'pot' && !e.potId ? '' : 'hidden'}><span>New pot name</span><input name="newPot" placeholder="e.g. Christmas fund"></label>
+      <div class="fund-fields" ${e.pay === 'pot' ? '' : 'hidden'}>
+        <label class="toggle"><input type="checkbox" name="autoFund" ${(id ? e.autoFund || fundNow : true) ? 'checked' : ''}><span><b>Start saving for it now</b><br><span class="muted small">Moves the amount needed into the pot every pay cycle from ${keyLabel(addMonths(cur, 1))} until the month before.</span></span></label>
+        <label class="field fundfrom-field"><span>Take the money from</span><select name="fundFrom">
+          <option value="float" ${(e.fundFrom || 'float') === 'float' ? 'selected' : ''}>My float (spare money each month)</option>
+          ${pots.map(p => `<option value="${p.id}" ${p.id === e.fundFrom ? 'selected' : ''}>${esc(p.name)}${p.amount ? ` (${money0(p.amount)}/month)` : ''}</option>`).join('')}
+        </select></label>
+        <p class="small fund-preview" style="margin:-4px 0 8px"></p>
+      </div>
       <label class="field"><span>Note</span><input name="note" value="${esc(e.note || '')}" autocomplete="off"></label>
       <button class="btn block" type="submit">${id ? 'Save plan' : 'Add plan'}</button>
     </form>
     ${id ? `<div class="action-list"><button class="btn danger" data-act="event-del" data-id="${id}">Remove plan</button></div>` : ''}`);
+  syncEventForm($('#sheet form'));
 }
 
 /* ---------------- sheets ---------------- */
@@ -796,7 +844,7 @@ const handlers = {
   },
   'add-event': el => eventSheet(null, el.dataset.month),
   event: el => eventSheet(el.dataset.id),
-  'event-del': el => { snapshot(); S.events = S.events.filter(e => e.id !== el.dataset.id); commit('Plan removed', true); },
+  'event-del': el => { snapshot(); const e = S.events.find(x => x.id === el.dataset.id); clearFunding(e); S.events = S.events.filter(x => x !== e); commit('Plan and its monthly transfers removed', true); },
   'event-type': el => {
     const f = el.closest('form'); const t = EVENT_TYPES[el.dataset.type];
     const F = f.elements;
@@ -809,18 +857,9 @@ const handlers = {
     syncEventForm(f);
   },
   'event-fund': el => {
-    const e = S.events.find(x => x.id === el.dataset.id); const st = planStatus(e); if (!st?.pot || !st.perMonth) return;
-    const cur = addMonths(currentKey(), 1); snapshot();
-    const pot = st.pot;
-    if (pot.from > cur) pot.from = cur;
-    // Save the extra each month from now until the month before the plan, without changing other months.
-    for (let k = cur; k < e.month; k = addMonths(k, 1)) {
-      const base = monthView(k).lines.find(l => l.id === pot.id);
-      if (!activeIn(pot, k)) continue;
-      const have = base ? base.planned : 0;
-      setOv(k, pot.id, { amount: round2(Math.max(have, st.perMonth)), skip: undefined });
-    }
-    commit(`${money0(st.perMonth)}/month going into ${pot.name} until ${keyLabel(addMonths(e.month, -1))}`, true);
+    // Re-open the plan so the person can choose where the money comes from.
+    const e = S.events.find(x => x.id === el.dataset.id); if (!e) return;
+    eventSheet(e.id, null, { fundNow: true });
   },
   'goto-month': el => { ui.tab = 'month'; ui.month = el.dataset.k; render(); scrollTo(0, 0); },
   'line-skip': el => {
@@ -909,9 +948,18 @@ const forms = {
       }
       data.potId = potId;
     }
-    if (id) Object.assign(S.events.find(e => e.id === id), data); else S.events.push({ id: uid(), ...data });
-    const st = planStatus(S.events.find(e => e.name === data.name && e.month === data.month));
-    commit(id ? 'Plan saved' : st && !st.onTrack && st.perMonth ? `Added. Save ${money0(st.perMonth)}/month to be ready` : 'Plan added', true);
+    data.autoFund = pay === 'pot' && fd.get('autoFund') === 'on';
+    data.fundFrom = fd.get('fundFrom') || 'float';
+    if (data.autoFund && data.fundFrom === data.potId) return toast('Pick a different pot to take the money from');
+    let e;
+    if (id) { e = S.events.find(x => x.id === id); Object.assign(e, data); } else { e = { id: uid(), ...data }; S.events.push(e); }
+    const shortfall = applyFunding(e);
+    const fi = fundingInfo(e); const st = planStatus(e);
+    let msg = id ? 'Plan saved' : 'Plan added';
+    if (fi) msg += `. ${money0(fi.perMonth)}/month from ${moveLabel(fi.from)}`;
+    if (shortfall > 0) msg += `, but ${moveLabel(data.fundFrom)} only covers part of it`;
+    else if (!fi && st && !st.onTrack && st.perMonth) msg += `. Save ${money0(st.perMonth)}/month to be ready`;
+    commit(msg, true);
   },
   goal: (f, fd) => { S.goals.push({ id: uid(), text: fd.get('text').trim(), done: false }); commit('Goal added'); },
   settings: (f, fd) => {
@@ -944,8 +992,24 @@ function syncEventForm(f) {
   const pot = f.elements.pay.value === 'pot';
   f.querySelector('.pot-field').hidden = !pot;
   f.querySelector('.newpot-field').hidden = !(pot && f.elements.potId.value === '__new');
+  const F = f.elements;
+  f.querySelector('.fund-fields').hidden = !pot;
+  f.querySelector('.fundfrom-field').hidden = !F.autoFund.checked;
+  [...F.fundFrom.options].forEach(o => { o.hidden = o.value === F.potId.value; });
+  if (F.fundFrom.value === F.potId.value) F.fundFrom.value = 'float';
+  // Live preview of the monthly amount needed.
+  const prev = f.querySelector('.fund-preview');
+  const amount = num(F.amount.value), month = F.month.value;
+  const start = addMonths(currentKey(), 1);
+  const n = (parseKey(month).y - parseKey(start).y) * 12 + parseKey(month).m - parseKey(start).m;
+  if (!pot || !F.autoFund.checked || !(amount > 0)) { prev.textContent = ''; return; }
+  if (n <= 0) { prev.textContent = 'This is too soon to save for month by month. Move money in from the Budget tab instead.'; return; }
+  const per = Math.ceil(amount / n);
+  const src = S.items.find(i => i.id === F.fundFrom.value);
+  prev.innerHTML = `About <b>${money0(per)}/month</b> for ${n} month${n === 1 ? '' : 's'}` + (src && src.amount < per ? `. ${esc(src.name)} only puts in ${money0(src.amount)}/month, so the rest won't be covered.` : '.') + (F.potId.value !== '__new' ? ' Anything already in the pot or planned for it counts.' : '');
 }
 document.addEventListener('change', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); });
+document.addEventListener('input', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#sheet').hidden) closeSheet(); });
 $('#settingsBtn').addEventListener('click', settingsSheet);
 
