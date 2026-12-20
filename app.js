@@ -145,11 +145,31 @@ function agreementLeft(it, k) {
 }
 /** What's owed on a debt right now: entered balance for cards, payments left (this month included) for agreements. */
 const debtNow = it => isTax(it) ? taxLeft(it, addMonths(currentKey(), -1)) : isAgreement(it) ? agreementLeft(it, addMonths(currentKey(), -1)) : (+it.balance || 0);
-/** Tax owed left after month k: the total owed less every payment made from the start month to k. */
-function taxLeft(it, k) {
+/**
+ * Tax owed is self-managed: each month's payment is what's left divided by the months left to the
+ * pay-off month, so a skipped or smaller month spreads over the rest automatically.
+ * Returns { [month]: { pay, left } } where left is what's owed after that month.
+ */
+function taxSchedule(it) {
+  const out = {};
   let left = +it.balance || 0;
-  for (let m = it.from; m <= k && left > 0; m = addMonths(m, 1)) left -= monthView(m).lines.find(l => l.id === it.id)?.effective || 0;
-  return round2(Math.max(0, left));
+  if (!it.until || !(left > 0)) return out;
+  for (let k = it.from; k <= it.until; k = addMonths(k, 1)) {
+    const ov = S.months[k]?.ov[it.id] || {};
+    const monthsLeft = (parseKey(it.until).y - parseKey(k).y) * 12 + parseKey(it.until).m - parseKey(k).m + 1;
+    const auto = Math.ceil(left / monthsLeft * 100) / 100;
+    const pay = (ov.skip || pauseAt(it, k)) ? 0 : round2(Math.min(left, ov.amount ?? auto));
+    left = round2(Math.max(0, left - pay));
+    out[k] = { pay, auto, left };
+  }
+  return out;
+}
+/** Tax owed left after month k. */
+function taxLeft(it, k) {
+  if (!it.until) return +it.balance || 0;
+  if (k < it.from) return +it.balance || 0;
+  const s = taxSchedule(it);
+  return s[k > it.until ? it.until : k]?.left ?? 0;
 }
 
 /**
@@ -175,7 +195,7 @@ function cardForecast(cardId, months = 24) {
 /** Month a card clears at the current payments after its last planned spend, or null if not within 10 years. */
 function cardClears(cardId, fc) {
   const ag = S.items.find(i => i.id === cardId);
-  if (ag && isTax(ag)) { const hit = fc.find(x => x.bal <= 0); return hit ? hit.k : null; }
+  if (ag && isTax(ag)) { const hit = fc.find(x => x.bal <= 0); return hit ? hit.k : (ag.until && taxLeft(ag, ag.until) > 0 ? null : ag.until); }
   if (ag && isAgreement(ag)) return ag.until;
   const lastSpend = S.events.filter(e => e.pay === 'card' && e.cardId === cardId).map(e => e.month).sort().at(-1) || currentKey();
   const hit = fc.find(x => x.k >= lastSpend && x.bal <= 0);
@@ -217,7 +237,8 @@ function monthView(k) {
   for (const it of S.items) {
     if (it.kind !== 'debt' || !it.payFrom || !activeIn(it, k) || pauseAt(it, k)) continue;
     const ov = m.ov[it.id] || {};
-    const amt = ov.skip ? 0 : (ov.amount ?? it.amount);
+    const sch = isTax(it) && it.until ? taxSchedule(it)[k] : null;
+    const amt = ov.skip ? 0 : sch ? sch.pay : (ov.amount ?? it.amount);
     const pot = S.items.find(i => i.id === it.payFrom);
     if (!(amt > 0) || !pot || !activeIn(pot, k) || pauseAt(pot, k)) continue;
     // Only what the pot actually gets that month can be used; any rest comes from the budget.
@@ -230,11 +251,13 @@ function monthView(k) {
   for (const mv of [...m.moves, ...autoMoves]) { out[mv.from] = (out[mv.from] || 0) + mv.amount; into[mv.to] = (into[mv.to] || 0) + mv.amount; }
   const lines = S.items.filter(it => activeIn(it, k)).map(it => {
     const ov = m.ov[it.id] || {};
-    const planned = ov.amount ?? it.amount;
+    const sched = isTax(it) && it.until ? taxSchedule(it)[k] : null;
+    const base = sched ? sched.auto : it.amount;
+    const planned = sched ? (ov.amount ?? sched.auto) : (ov.amount ?? it.amount);
     const paused = !!pauseAt(it, k);
     const moved = out[it.id] || 0, added = into[it.id] || 0;
-    const effective = (ov.skip || paused) ? 0 : Math.max(0, round2(planned - moved + added));
-    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base: it.amount, planned, moved, added, effective, paused, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== it.amount, pot: potOf(it.kind) };
+    const effective = sched ? sched.pay : (ov.skip || paused) ? 0 : Math.max(0, round2(planned - moved + added));
+    return { it, id: it.id, name: it.name, kind: it.kind, category: it.category, base, planned, moved, added, effective, paused, skip: !!ov.skip, paid: !!ov.paid, overridden: ov.amount != null && ov.amount !== base, pot: potOf(it.kind) };
   });
   const extras = m.extras.map(x => ({ ...x, extra: true, effective: +x.amount || 0, kind: x.pot === 'save' ? 'saving' : 'expense', paid: !!x.paid }));
   const events = S.events.filter(e => e.month === k);
@@ -883,7 +906,7 @@ function itemSheet(id) {
     <form data-form="item" data-id="${id || ''}">
       <label class="field"><span>Name</span><input name="name" required value="${esc(it.name || '')}" placeholder="e.g. Netflix" autocomplete="off"></label>
       <label class="field"><span>Type</span><select name="kind">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${k === it.kind ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-      ${moneyField('amount', 'Monthly amount', it.amount, 'required')}
+      <div class="amount-field">${moneyField('amount', 'Monthly amount', it.amount, 'required')}</div>
       <label class="field"><span>Category</span><select name="category">${CATEGORIES.map(c => `<option ${c === it.category ? 'selected' : ''}>${c}</option>`).join('')}${!CATEGORIES.includes(it.category) && it.category ? `<option selected>${esc(it.category)}</option>` : ''}</select></label>
       <label class="field debt-only" ${it.kind === 'debt' ? '' : 'hidden'}><span>Kind of debt</span><select name="debtType">${Object.entries(DEBT_TYPES).map(([k, l]) => `<option value="${k}" ${k === (it.debtType || 'card') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label class="toggle saving-only" ${it.kind === 'saving' ? '' : 'hidden'}><input type="checkbox" name="longTerm" ${it.longTerm ? 'checked' : ''}><span><b>Long-term saving</b><br><span class="muted small">Counts towards your ISA totals on Insights.</span></span></label>
@@ -914,14 +937,16 @@ function syncItemForm(f) {
   f.querySelector('.from-label').textContent = tax ? 'Start paying in' : 'Starts in';
   f.querySelector('.balance-field span').textContent = tax ? 'Total owed' : 'Balance today (optional)';
   // For tax owed, suggest the monthly payment that clears it by the pay-off month.
+  f.querySelector('.amount-field').hidden = tax;
+  F.amount.required = !tax;
   const hint = f.querySelector('.tax-hint');
   const total = num(F.balance.value), from = F.from.value, until = F.until.value;
   if (tax && total > 0 && until && until >= from) {
     const n = (parseKey(until).y - parseKey(from).y) * 12 + parseKey(until).m - parseKey(from).m + 1;
     const per = Math.ceil(total / n * 100) / 100;
     hint.hidden = false;
-    hint.innerHTML = `${n} payment${n === 1 ? '' : 's'} of about <b>${money(per)}</b> clears it by ${keyLabel(until)}. <button type="button" class="btn ghost" style="padding:0;min-height:0;font-size:inherit" data-act="use-amount" data-v="${per}">Use this</button>`;
-  } else if (tax) { hint.hidden = false; hint.textContent = 'Enter the total owed and a pay-off month to see the monthly amount needed.'; }
+    hint.innerHTML = `Paid automatically: <b>${money(per)}</b> a month for ${n} month${n === 1 ? '' : 's'}, clearing it by ${keyLabel(until)}. If you skip or change a month on the Budget tab, the rest is spread over the months left.`;
+  } else if (tax) { hint.hidden = false; hint.textContent = 'Enter the total owed and a pay-off month, and the monthly payments are worked out for you.'; }
   else hint.hidden = true;
 }
 
@@ -1169,6 +1194,11 @@ const forms = {
     data.balance = bal === '' ? undefined : round2(parseFloat(bal));
     data.debtType = data.kind === 'debt' ? fd.get('debtType') : undefined;
     data.payFrom = data.kind === 'debt' && fd.get('payFrom') ? fd.get('payFrom') : undefined;
+    if (data.debtType === 'tax') {
+      if (!(data.balance > 0) || !data.until) return toast('Enter the total owed and a pay-off month');
+      const n = (parseKey(data.until).y - parseKey(data.from).y) * 12 + parseKey(data.until).m - parseKey(data.from).m + 1;
+      data.amount = Math.ceil(data.balance / n * 100) / 100;
+    }
     data.longTerm = data.kind === 'saving' && fd.get('longTerm') === 'on' ? true : undefined;
     const bl = String(fd.get('balloon') ?? '').trim();
     data.balloon = data.debtType === 'pcp' && bl !== '' ? num(bl) : undefined;
@@ -1313,7 +1343,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '16 (20 Dec 2026)';
+const APP_VERSION = '17 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
