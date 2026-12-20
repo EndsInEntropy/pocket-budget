@@ -37,7 +37,16 @@ function normalise(d) {
     }
     d.flags.planPotsEnd = true;
   }
-  d.version = 3;
+  // v4: the v3 clean-up skipped any pot with "holiday" in its name; only the permanent Holiday Expenses pot should be skipped.
+  if (!d.flags.planPotsEnd2) {
+    for (const it of d.items) {
+      if (it.kind !== 'saving' || it.amount || it.balance || it.name === 'Holiday Expenses') continue;
+      const evs = d.events.filter(e => e.pay === 'pot' && e.potId === it.id);
+      if (evs.length) { it.planPot = true; it.until = evs.map(e => e.month).sort().at(-1); }
+    }
+    d.flags.planPotsEnd2 = true;
+  }
+  d.version = 4;
   return d;
 }
 // currentKey() needs S.settings; during load S isn't set yet.
@@ -783,6 +792,7 @@ function settingsSheet() {
       <button class="btn block" type="submit">Save settings</button>
     </form>
     <hr class="sep">
+    <p class="tiny muted">App version ${APP_VERSION}</p>
     <p class="sub">Your budget is stored only on this phone. Export a backup now and then, and keep it somewhere safe.</p>
     <div class="action-list">
       <button class="btn secondary" data-act="export">Export backup file</button>
@@ -1051,7 +1061,13 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+const APP_VERSION = '5 (20 Dec 2026)';
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
+  // When a new version takes over, reload once so the new code runs straight away.
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded && navigator.serviceWorker.controller) { reloaded = true; location.reload(); } });
+}
 navigator.storage?.persist?.();
 
 S = load();
