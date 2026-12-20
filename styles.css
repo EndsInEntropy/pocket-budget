@@ -138,6 +138,9 @@ main { padding: 4px 16px 24px; max-width: 640px; margin: 0 auto; outline: none; 
 .btn.block { width: 100%; }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .btn-row .btn { flex: 1; }
+.btn-row.three { flex-wrap: nowrap; gap: 6px; margin-bottom: 76px; }
+.btn-row.three .btn { padding: 10px 6px; font-size: 14px; white-space: nowrap; min-width: 0; }
+.btn:disabled { opacity: .4; }
 .fab { position: fixed; right: 18px; bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 4; width: 56px; height: 56px; border-radius: 18px; border: 0; background: var(--accent); color: #fff; box-shadow: 0 6px 20px rgba(0,0,0,.18); font-size: 28px; line-height: 1; }
 
 .banner { display: flex; gap: 12px; align-items: center; padding: 14px; border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); margin: 12px 0; }

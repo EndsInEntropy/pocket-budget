@@ -604,12 +604,11 @@ function monthTab() {
   ${section('Savings', tot(savings), savings.map(lineRow).join(''))}
   ${moves ? section('Redistributed', '', moves) : ''}
   ${section('Guilt-free', money(v.planned.guilt), `<button class="item" data-act="guilt"><span class="dot" style="background:var(--pot-guilt)"></span><span class="main"><span class="title">Guilt-free spending</span><span class="meta">${v.guiltUses.length ? `<span>${money0(v.guiltUses.reduce((s, u) => s + u.amount, 0))} on ${esc(v.guiltUses.map(u => u.name).join(', '))}</span>${v.guiltLeft >= 0 ? `<span>${money(v.guiltLeft)} left</span>` : `<span class="status bad">▼ ${money0(-v.guiltLeft)} over, taken from float</span>`}` : `Allowance ${money(v.allowance.guilt)}${v.m.guilt == null ? ' · set from your split' : ''}`}</span></span><span class="amt">${money(v.planned.guilt)}</span></button>`)}
-  <div class="btn-row" style="margin-top:16px">
+  <div class="btn-row three" style="margin-top:16px">
     <button class="btn secondary" data-act="add-extra">+ One-off</button>
     <button class="btn secondary" data-act="move">Move money</button>
+    <button class="btn secondary" data-act="overpay" ${S.items.some(i => canOverpay(i) && activeIn(i, k)) ? '' : 'disabled'}>Overpay debt</button>
   </div>
-  ${S.items.some(i => canOverpay(i) && activeIn(i, k)) ? `<button class="btn ghost" data-act="overpay" style="margin-top:6px">Overpay a debt</button>` : ''}
-  <button class="btn ghost" data-act="add-event" data-month="${k}" style="margin-top:6px">+ Plan a big expense or holiday in ${keyLabel(k).split(' ')[0]}</button>
   <button class="fab" data-act="add-item" aria-label="Add a regular payment">+</button>`;
 }
 
@@ -1497,7 +1496,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '21 (20 Dec 2026)';
+const APP_VERSION = '22 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
