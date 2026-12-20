@@ -267,8 +267,11 @@ function planStatus(e) {
 function syncPlanPots() {
   for (const it of S.items) {
     if (!it.planPot) continue;
-    const months = S.events.filter(e => e.pay === 'pot' && e.potId === it.id).map(e => e.month).sort();
+    const evs = S.events.filter(e => e.pay === 'pot' && e.potId === it.id);
+    const months = evs.map(e => e.month).sort();
     if (months.length) it.until = months.at(-1);
+    const starts = evs.filter(e => e.autoFund).map(fundStartOf).sort();
+    if (starts.length && starts[0] > currentKey()) it.from = starts[0];
   }
 }
 /** First month a plan's monthly saving goes in: the plan's chosen start, never before next month. */
@@ -501,6 +504,14 @@ function planView() {
     const list = items.filter(i => i.kind === kind).sort((a, b) => b.amount - a.amount);
     if (!list.length) return '';
     return section(title, f === 'active' ? money(list.filter(i => activeIn(i, k)).reduce((s, i) => s + i.amount, 0)) + '/mo' : '', list.map(it => {
+      // A pot that's only filled by a plan shows the plan's saving and opens the plan.
+      const plan = !it.amount && it.kind === 'saving' && S.events.filter(e => e.pay === 'pot' && e.potId === it.id && e.month >= k).sort((a, b) => a.month.localeCompare(b.month))[0];
+      if (plan) {
+        const fi = fundingInfo(plan);
+        const meta = [`<span class="tag blue">Plan: ${esc(plan.name)}</span>`, fi ? `<span>Saving ${keyShort(fundStartOf(plan))} ${parseKey(fundStartOf(plan)).y} to ${keyShort(fi.last)} ${parseKey(fi.last).y}</span>` : `<span>For ${keyLabel(plan.month)}, no monthly saving set</span>`];
+        if (fi && fi.from !== 'float') meta.push(`<span>from ${esc(moveLabel(fi.from))}</span>`);
+        return `<button class="item" data-act="event" data-id="${plan.id}"><span class="main"><span class="title">${esc(it.name)}</span><span class="meta">${meta.join('')}</span></span><span class="amt">${fi ? money(fi.perMonth) + '<s style="text-decoration:none">a month</s>' : money(0)}</span></button>`;
+      }
       const ended = it.until && it.until < k;
       const meta = [`<span>${esc(it.category || '')}</span>`];
       if (ended) meta.push(`<span class="tag">Ended ${keyShort(it.until)} ${parseKey(it.until).y}</span>`);
@@ -1249,7 +1260,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '14 (20 Dec 2026)';
+const APP_VERSION = '15 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
@@ -1259,6 +1270,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 navigator.storage?.persist?.();
 
 S = load();
+if (S) { syncPlanPots(); save(); }
 // exposed for tests
 window.__budget = { monthView, currentKey, cycleRange, get state() { return S; } };
 render();
