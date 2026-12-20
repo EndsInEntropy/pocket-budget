@@ -55,6 +55,10 @@ function normalise(d) {
     }
     d.flags.v5 = true;
   }
+  if (!d.flags.v6) {
+    for (const it of d.items) if (it.kind === 'debt' && !it.debtType && /\b(hmrc|tax)\b/i.test(it.name)) it.debtType = 'tax';
+    d.flags.v6 = true;
+  }
   d.version = 5;
   return d;
 }
@@ -128,10 +132,11 @@ function notionalIncome() {
   return round2(last.reduce((s, i) => s + (+i.amount || 0), 0));
 }
 const savingPots = () => S.items.filter(i => i.kind === 'saving');
-const DEBT_TYPES = { card: 'Credit card', loan: 'Loan', lease: 'Personal lease', pcp: 'PCP finance' };
+const DEBT_TYPES = { card: 'Credit card', loan: 'Loan', lease: 'Personal lease', pcp: 'PCP finance', tax: 'Tax owed (e.g. HMRC)' };
+const isTax = it => it.kind === 'debt' && it.debtType === 'tax';
 const isAgreement = it => it.kind === 'debt' && (it.debtType === 'lease' || it.debtType === 'pcp' || it.debtType === 'loan') && !!it.until;
 // Debts still running that you can spend on (cards), not fixed agreements.
-const cards = () => S.items.filter(i => i.kind === 'debt' && !isAgreement(i) && i.debtType !== 'lease' && i.debtType !== 'pcp' && (!i.until || i.until >= currentKey()));
+const cards = () => S.items.filter(i => i.kind === 'debt' && !isAgreement(i) && !['lease', 'pcp', 'tax'].includes(i.debtType) && (!i.until || i.until >= currentKey()));
 /** Payments left on a fixed agreement after month k (k's own payment already made), plus any final payment. */
 function agreementLeft(it, k) {
   if (!it.until || k >= it.until) return 0;
@@ -139,7 +144,13 @@ function agreementLeft(it, k) {
   return round2(n * (+it.amount || 0) + (+it.balloon || 0));
 }
 /** What's owed on a debt right now: entered balance for cards, payments left (this month included) for agreements. */
-const debtNow = it => isAgreement(it) ? agreementLeft(it, addMonths(currentKey(), -1)) : (+it.balance || 0);
+const debtNow = it => isTax(it) ? taxLeft(it, addMonths(currentKey(), -1)) : isAgreement(it) ? agreementLeft(it, addMonths(currentKey(), -1)) : (+it.balance || 0);
+/** Tax owed left after month k: the total owed less every payment made from the start month to k. */
+function taxLeft(it, k) {
+  let left = +it.balance || 0;
+  for (let m = it.from; m <= k && left > 0; m = addMonths(m, 1)) left -= monthView(m).lines.find(l => l.id === it.id)?.effective || 0;
+  return round2(Math.max(0, left));
+}
 
 /**
  * Forecast a card's balance at the end of each month from now: today's balance, plus
@@ -148,6 +159,7 @@ const debtNow = it => isAgreement(it) ? agreementLeft(it, addMonths(currentKey()
 function cardForecast(cardId, months = 24) {
   const card = S.items.find(i => i.id === cardId);
   const cur = currentKey();
+  if (card && isTax(card)) return Array.from({ length: months }, (_, i) => { const k = addMonths(cur, i); return { k, spend: 0, pay: monthView(k).lines.find(l => l.id === card.id)?.effective || 0, bal: taxLeft(card, k) }; });
   if (card && isAgreement(card)) return Array.from({ length: months }, (_, i) => { const k = addMonths(cur, i); return { k, spend: 0, pay: k <= card.until ? card.amount : 0, bal: agreementLeft(card, k) }; });
   let bal = +(card?.balance) || 0;
   const out = [];
@@ -163,6 +175,7 @@ function cardForecast(cardId, months = 24) {
 /** Month a card clears at the current payments after its last planned spend, or null if not within 10 years. */
 function cardClears(cardId, fc) {
   const ag = S.items.find(i => i.id === cardId);
+  if (ag && isTax(ag)) { const hit = fc.find(x => x.bal <= 0); return hit ? hit.k : null; }
   if (ag && isAgreement(ag)) return ag.until;
   const lastSpend = S.events.filter(e => e.pay === 'card' && e.cardId === cardId).map(e => e.month).sort().at(-1) || currentKey();
   const hit = fc.find(x => x.k >= lastSpend && x.bal <= 0);
@@ -199,7 +212,22 @@ function monthView(k) {
   const income = projected ? notional : incomeActual;
   const split = S.settings.split;
   const out = {}; const into = {};
-  for (const mv of m.moves) { out[mv.from] = (out[mv.from] || 0) + mv.amount; into[mv.to] = (into[mv.to] || 0) + mv.amount; }
+  // Debts set to be paid from a savings pot take that money from the pot each month, not from the budget.
+  const autoMoves = [];
+  for (const it of S.items) {
+    if (it.kind !== 'debt' || !it.payFrom || !activeIn(it, k) || pauseAt(it, k)) continue;
+    const ov = m.ov[it.id] || {};
+    const amt = ov.skip ? 0 : (ov.amount ?? it.amount);
+    const pot = S.items.find(i => i.id === it.payFrom);
+    if (!(amt > 0) || !pot || !activeIn(pot, k) || pauseAt(pot, k)) continue;
+    // Only what the pot actually gets that month can be used; any rest comes from the budget.
+    const pov = m.ov[pot.id] || {};
+    const potIn = pov.skip ? 0 : +(pov.amount ?? pot.amount) || 0;
+    const used = autoMoves.filter(x => x.from === pot.id).reduce((s, x) => s + x.amount, 0) + m.moves.filter(x => x.from === pot.id).reduce((s, x) => s + x.amount, 0);
+    const take = round2(Math.min(+amt, Math.max(0, potIn - used)));
+    if (take > 0) autoMoves.push({ id: 'auto-' + it.id, from: pot.id, to: 'expense', amount: take, note: `Pays ${it.name}`, auto: true });
+  }
+  for (const mv of [...m.moves, ...autoMoves]) { out[mv.from] = (out[mv.from] || 0) + mv.amount; into[mv.to] = (into[mv.to] || 0) + mv.amount; }
   const lines = S.items.filter(it => activeIn(it, k)).map(it => {
     const ov = m.ov[it.id] || {};
     const planned = ov.amount ?? it.amount;
@@ -232,7 +260,7 @@ function monthView(k) {
   const float = round2(income - outTotal);
   const all = [...lines, ...extras].filter(l => !l.skip && !l.paused && l.effective > 0);
   const paidCount = all.filter(l => l.paid).length;
-  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, guiltBase, moves: m.moves, paidCount, totalCount: all.length, exists: !!getMonth(k) };
+  return { k, m, income, incomeActual, projected, lines, extras, events, eventLines, big, allowance, planned, out: outTotal, float, guiltBase, moves: [...m.moves, ...autoMoves], paidCount, totalCount: all.length, exists: !!getMonth(k) };
 }
 
 function byCategory(v) {
@@ -434,6 +462,7 @@ function lineRow(l) {
   if (l.moved) meta.push(`<span class="tag warn">${money(l.moved)} moved out</span>`);
   if (l.added) meta.push(`<span class="tag good">+${money(l.added)} moved in</span>`);
   if (!l.extra && l.it.until) meta.push(`<span class="tag">Ends after ${keyShort(l.it.until)}</span>`);
+  if (l.kind === 'debt' && l.it.payFrom) meta.push(`<span class="tag good">From ${esc(potName(l.it.payFrom))}</span>`);
   if (l.kind === 'debt' && ui.month && ui.month >= currentKey() && (l.it.balance != null || S.events.some(e => e.cardId === l.id))) {
     const at = cardForecast(l.id, 36).find(x => x.k === ui.month);
     if (at) meta.push(`<span class="tag warn">Balance after ~${money0(at.bal)}</span>`);
@@ -468,6 +497,7 @@ function monthTab() {
     : v.m.income.map(i => `<button class="item" data-act="income"><span class="dot" style="background:var(--good)"></span><span class="main"><span class="title">${esc(i.name)}</span></span><span class="amt">${money(i.amount)}</span></button>`).join('');
   const moves = v.moves.map(mv => {
     const dot = POTS[mv.to] ? `var(--pot-${mv.to})` : mv.to === 'float' ? 'var(--pot-float)' : 'var(--pot-save)';
+    if (mv.auto) return `<button class="item" data-act="edit-item" data-id="${mv.id.slice(5)}"><span class="dot" style="background:${dot}"></span><span class="main"><span class="title">${esc(moveLabel(mv.from))} → ${esc(mv.note.replace(/^Pays /, ''))}</span><span class="meta">Set on the debt · tap to change</span></span><span class="amt">${money(mv.amount)}</span></button>`;
     return `<button class="item" data-act="move-del" data-id="${mv.id}"><span class="dot" style="background:${dot}"></span><span class="main"><span class="title">${esc(moveLabel(mv.from))} → ${esc(moveLabel(mv.to))}</span><span class="meta">${esc(mv.note || 'Redistributed this month')} · tap to undo</span></span><span class="amt">${money(mv.amount)}</span></button>`;
   }).join('');
   return `${cycleHeader(k, { pager: true })}
@@ -737,7 +767,8 @@ function potsFillingCard() {
 
 function cardsAheadCard(keys) {
   const list = [...cards().filter(c => (c.balance > 0) || S.events.some(e => e.pay === 'card' && e.cardId === c.id && e.month >= keys[0])),
-    ...S.items.filter(i => isAgreement(i) && i.until >= currentKey())];
+    ...S.items.filter(i => isAgreement(i) && i.until >= currentKey()),
+    ...S.items.filter(i => isTax(i) && debtNow(i) > 0)];
   const missing = S.items.filter(i => i.kind === 'debt' && ['lease', 'pcp', 'loan'].includes(i.debtType) && !i.until);
   const note = missing.length ? `<p class="small" style="margin:10px 0 0">Add the contract end date for ${missing.map(i => `<button class="btn ghost" style="padding:0;min-height:0;font-size:inherit" data-act="edit-item" data-id="${i.id}">${esc(i.name)}</button>`).join(' and ')} to include ${missing.length === 1 ? 'it' : 'them'}.</p>` : '';
   if (!list.length) return missing.length ? `<div class="card"><h2>Debts</h2>${note}</div>` : '';
@@ -753,16 +784,16 @@ function cardsAheadCard(keys) {
     body = `<div class="row-between" style="margin-top:8px"><span class="hero-label">Total owed now</span><span class="num" style="font-size:22px;font-weight:650">${money0(nowTotal)}</span></div>
       <p class="small muted" style="margin:2px 0 6px">Peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${last ? `all clear by ${keyLabel(last)}` : 'not all cleared at current payments'}</p>
       ${lineArea({ labels: total.map(x => keyShort(x.k)), values: total.map(x => x.bal), color: 'var(--debt)', height: 140, tickEvery: 2 })}
-      <div style="margin-top:10px">${fcs.map(({ c, clears }) => `<div class="row-between small" style="padding:7px 0;border-top:1px solid var(--grid)"><span>${esc(c.name)}<br><span class="muted tiny">${isAgreement(c) ? DEBT_TYPES[c.debtType] + ' · ' : ''}${c.amount ? money0(c.amount) + '/month' : 'no payment set'}${clears ? (isAgreement(c) ? ' · ends ' : ' · clear by ') + keyLabel(clears) : ''}${c.balloon ? ' · final ' + money0(c.balloon) : ''}</span></span><span class="num" style="font-weight:600">${isAgreement(c) || c.balance != null ? money0(debtNow(c)) : '<span class="muted">not entered</span>'}</span></div>`).join('')}</div>`;
+      <div style="margin-top:10px">${fcs.map(({ c, clears }) => `<div class="row-between small" style="padding:7px 0;border-top:1px solid var(--grid)"><span>${esc(c.name)}<br><span class="muted tiny">${isAgreement(c) || isTax(c) ? DEBT_TYPES[c.debtType].replace(/ \(.*\)/, '') + ' · ' : ''}${c.payFrom ? 'from ' + esc(potName(c.payFrom)) + ' · ' : ''}${c.amount ? money0(c.amount) + '/month' : 'no payment set'}${clears ? (isAgreement(c) ? ' · ends ' : ' · clear by ') + keyLabel(clears) : ''}${c.balloon ? ' · final ' + money0(c.balloon) : ''}</span></span><span class="num" style="font-weight:600">${isAgreement(c) || isTax(c) || c.balance != null ? money0(debtNow(c)) : '<span class="muted">not entered</span>'}</span></div>`).join('')}</div>`;
   } else {
     body = fcs.map(({ c, fc, clears }) => {
       const peak = fc.reduce((a2, b2) => (b2.bal > a2.bal ? b2 : a2));
-      return `<div style="margin-top:14px"><div class="row-between"><b>${esc(c.name)}</b><span class="num" style="font-weight:650">${isAgreement(c) || c.balance != null ? 'Now ' + money0(debtNow(c)) : '<span class="muted small">Balance not entered</span>'}</span></div>
+      return `<div style="margin-top:14px"><div class="row-between"><b>${esc(c.name)}</b><span class="num" style="font-weight:650">${isAgreement(c) || isTax(c) || c.balance != null ? 'Now ' + money0(debtNow(c)) : '<span class="muted small">Balance not entered</span>'}</span></div>
         <p class="small muted" style="margin:2px 0 6px">${c.amount ? money0(c.amount) + '/month' : 'No payment set'} · peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${clears ? `clear by ${keyLabel(clears)}` : c.amount ? 'won\'t clear within 10 years' : 'set a payment to see when it clears'}</p>
         ${lineArea({ labels: fc.map(x => keyShort(x.k)), values: fc.map(x => x.bal), color: 'var(--debt)', height: 130, tickEvery: 2 })}</div>`;
     }).join('');
   }
-  return `<div class="card"><h2>Debts</h2><p class="sub">Next 12 months. Cards use today's balance, planned card spending and your payments (no interest). Leases and PCP use the payments left to the contract end.</p>${toggle}${body}${note}</div>`;
+  return `<div class="card"><h2>Debts</h2><p class="sub">Next 12 months. Cards use today's balance, planned card spending and your payments (no interest). Leases and PCP use the payments left to the contract end; tax owed uses the total less what you've paid.</p>${toggle}${body}${note}</div>`;
 }
 
 function eventSheet(id, month, { fundNow = false } = {}) {
@@ -857,8 +888,13 @@ function itemSheet(id) {
       <label class="field debt-only" ${it.kind === 'debt' ? '' : 'hidden'}><span>Kind of debt</span><select name="debtType">${Object.entries(DEBT_TYPES).map(([k, l]) => `<option value="${k}" ${k === (it.debtType || 'card') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label class="toggle saving-only" ${it.kind === 'saving' ? '' : 'hidden'}><input type="checkbox" name="longTerm" ${it.longTerm ? 'checked' : ''}><span><b>Long-term saving</b><br><span class="muted small">Counts towards your ISA totals on Insights.</span></span></label>
       <div class="balance-field">${moneyField('balance', 'Balance today (optional)', it.balance ?? '', 'min="-1000000"')}</div>
+      <label class="field payfrom-field" ${it.kind === 'debt' ? '' : 'hidden'}><span>Pay it from</span><select name="payFrom">
+        <option value="">My monthly budget (Expenses)</option>
+        ${savingPots().filter(s => !s.until || s.until >= currentKey()).map(s => `<option value="${s.id}" ${s.id === it.payFrom ? 'selected' : ''}>${esc(s.name)} (savings pot)</option>`).join('')}
+      </select></label>
+      <p class="small tax-hint" style="margin:-4px 0 8px" hidden></p>
       <div class="balloon-field" ${it.kind === 'debt' && it.debtType === 'pcp' ? '' : 'hidden'}>${moneyField('balloon', 'Final (balloon) payment, if you plan to pay it', it.balloon ?? '')}</div>
-      <label class="field"><span>Starts in</span><select name="from">${monthOpts(it.from)}</select></label>
+      <label class="field"><span class="from-label">Starts in</span><select name="from">${monthOpts(it.from)}</select></label>
       <label class="field"><span class="until-label">${['lease', 'pcp', 'loan'].includes(it.debtType) && it.kind === 'debt' ? 'Contract end (last payment)' : 'Last month'}</span><select name="until"><option value="">Keeps going</option>${monthOpts(it.until)}</select></label>
       <label class="field"><span>Note</span><input name="note" value="${esc(it.note || '')}" autocomplete="off"></label>
       <button class="btn block" type="submit">${id ? 'Save changes' : 'Add payment'}</button>
@@ -872,7 +908,21 @@ function syncItemForm(f) {
   f.querySelector('.saving-only').hidden = F.kind.value !== 'saving';
   f.querySelector('.balance-field').hidden = ag || F.kind.value === 'expense';
   f.querySelector('.balloon-field').hidden = !(debt && F.debtType.value === 'pcp');
-  f.querySelector('.until-label').textContent = ag ? 'Contract end (last payment)' : 'Last month';
+  const tax = debt && F.debtType.value === 'tax';
+  f.querySelector('.payfrom-field').hidden = !debt;
+  f.querySelector('.until-label').textContent = tax ? 'Pay off by (last payment)' : ag ? 'Contract end (last payment)' : 'Last month';
+  f.querySelector('.from-label').textContent = tax ? 'Start paying in' : 'Starts in';
+  f.querySelector('.balance-field span').textContent = tax ? 'Total owed' : 'Balance today (optional)';
+  // For tax owed, suggest the monthly payment that clears it by the pay-off month.
+  const hint = f.querySelector('.tax-hint');
+  const total = num(F.balance.value), from = F.from.value, until = F.until.value;
+  if (tax && total > 0 && until && until >= from) {
+    const n = (parseKey(until).y - parseKey(from).y) * 12 + parseKey(until).m - parseKey(from).m + 1;
+    const per = Math.ceil(total / n * 100) / 100;
+    hint.hidden = false;
+    hint.innerHTML = `${n} payment${n === 1 ? '' : 's'} of about <b>${money(per)}</b> clears it by ${keyLabel(until)}. <button type="button" class="btn ghost" style="padding:0;min-height:0;font-size:inherit" data-act="use-amount" data-v="${per}">Use this</button>`;
+  } else if (tax) { hint.hidden = false; hint.textContent = 'Enter the total owed and a pay-off month to see the monthly amount needed.'; }
+  else hint.hidden = true;
 }
 
 function incomeSheet() {
@@ -1069,6 +1119,7 @@ const handlers = {
     eventSheet(e.id, null, { fundNow: true });
   },
   'ins-year': el => { ui.insightsYear = +el.dataset.y; ui.insightsSel = -1; render(); },
+  'use-amount': el => { const f = el.closest('form'); f.elements.amount.value = el.dataset.v; },
   'debt-view': el => { ui.debtView = el.dataset.v; render(); },
   'goto-month': el => { ui.tab = 'month'; ui.month = el.dataset.k; render(); scrollTo(0, 0); },
   'line-skip': el => {
@@ -1117,6 +1168,7 @@ const forms = {
     const bal = String(fd.get('balance') ?? '').trim();
     data.balance = bal === '' ? undefined : round2(parseFloat(bal));
     data.debtType = data.kind === 'debt' ? fd.get('debtType') : undefined;
+    data.payFrom = data.kind === 'debt' && fd.get('payFrom') ? fd.get('payFrom') : undefined;
     data.longTerm = data.kind === 'saving' && fd.get('longTerm') === 'on' ? true : undefined;
     const bl = String(fd.get('balloon') ?? '').trim();
     data.balloon = data.debtType === 'pcp' && bl !== '' ? num(bl) : undefined;
@@ -1241,6 +1293,7 @@ function syncEventForm(f) {
   prev.innerHTML = `About <b>${money0(per)}/month</b> for ${n} month${n === 1 ? '' : 's'}` + (src && src.amount < per ? `. ${esc(src.name)} only puts in ${money0(src.amount)}/month, so the rest won't be covered.` : '.') + (F.potId.value !== '__new' ? ' Anything already in the pot or planned for it counts.' : '');
 }
 document.addEventListener('change', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); const g = e.target.closest('form[data-form=item]'); if (g) syncItemForm(g); });
+document.addEventListener('input', e => { const g = e.target.closest('form[data-form=item]'); if (g) syncItemForm(g); });
 document.addEventListener('input', e => { const f = e.target.closest('form[data-form=event]'); if (f) syncEventForm(f); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#sheet').hidden) closeSheet(); });
 $('#settingsBtn').addEventListener('click', settingsSheet);
@@ -1260,7 +1313,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '15 (20 Dec 2026)';
+const APP_VERSION = '16 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
