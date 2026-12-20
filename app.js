@@ -477,10 +477,10 @@ function potMeter(p, v) {
 
 const checkSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
-function lineRow(l) {
+function lineRow(l, { noCat = false } = {}) {
   const meta = [];
   if (l.extra) meta.push('<span class="tag blue">One-off</span>');
-  else meta.push(`<span>${esc(l.category || KINDS[l.kind])}</span>`);
+  else if (!noCat) meta.push(`<span>${esc(l.category || KINDS[l.kind])}</span>`);
   if (l.paused) meta.push('<span class="tag">Paused</span>');
   else if (l.skip) meta.push('<span class="tag">Skipped this month</span>');
   if (l.overridden && !l.skip) meta.push(`<span class="tag warn">Usually ${money(l.base)}</span>`);
@@ -501,6 +501,15 @@ function lineRow(l) {
     </button>
     <button class="amt" style="background:none;border:0;padding:0" data-act="${l.extra ? 'extra' : 'line'}" data-id="${l.id}">${money(off ? l.planned : l.effective)}${showWas ? `<s>${money(l.planned)}</s>` : ''}</button>
   </div>`;
+}
+
+/** Rows grouped under category headings, biggest category first, each with its subtotal. */
+function grouped(list, amt, row) {
+  const map = new Map();
+  for (const l of list) { const c = l.category || 'Other'; if (!map.has(c)) map.set(c, []); map.get(c).push(l); }
+  return [...map.entries()].map(([c, ls]) => ({ c, ls, t: ls.reduce((s, l) => s + amt(l), 0) }))
+    .sort((a, b) => b.t - a.t || a.c.localeCompare(b.c))
+    .map(g => `<div class="group-head"><span>${esc(g.c)}</span><span class="num">${money(g.t)}</span></div>${g.ls.map(row).join('')}`).join('');
 }
 
 function section(title, total, body, extra = '') {
@@ -534,7 +543,7 @@ function monthTab() {
   </div>
   ${section('Income', money(v.income), incomeRows || '', '')}
   ${v.events.length ? section('Planned for this month', money(v.events.reduce((s, e) => s + +e.amount, 0)), v.events.map(eventRow).join('')) : ''}
-  ${section('Expenses', tot(exp), exp.map(lineRow).join(''))}
+  ${section('Expenses', tot(exp), grouped(exp, l => l.effective, l => lineRow(l, { noCat: true })))}
   ${debts.length ? section('Debt payments', tot(debts), debts.map(lineRow).join('')) : ''}
   ${section('Savings', tot(savings), savings.map(lineRow).join(''))}
   ${moves ? section('Redistributed', '', moves) : ''}
@@ -558,7 +567,7 @@ function planView() {
   const body = groups.map(([kind, title]) => {
     const list = items.filter(i => i.kind === kind).sort((a, b) => b.amount - a.amount);
     if (!list.length) return '';
-    return section(title, f === 'active' ? money(list.filter(i => activeIn(i, k)).reduce((s, i) => s + i.amount, 0)) + '/mo' : '', list.map(it => {
+    const row = (it, noCat) => {
       // A pot that's only filled by a plan shows the plan's saving and opens the plan.
       const plan = !it.amount && it.kind === 'saving' && S.events.filter(e => e.pay === 'pot' && e.potId === it.id && e.month >= k).sort((a, b) => a.month.localeCompare(b.month))[0];
       if (plan) {
@@ -568,14 +577,17 @@ function planView() {
         return `<button class="item" data-act="event" data-id="${plan.id}"><span class="main"><span class="title">${esc(it.name)}</span><span class="meta">${meta.join('')}</span></span><span class="amt">${fi ? money(fi.perMonth) + '<s style="text-decoration:none">a month</s>' : money(0)}</span></button>`;
       }
       const ended = it.until && it.until < k;
-      const meta = [`<span>${esc(it.category || '')}</span>`];
+      const meta = noCat ? [] : [`<span>${esc(it.category || '')}</span>`];
       if (ended) meta.push(`<span class="tag">Ended ${keyShort(it.until)} ${parseKey(it.until).y}</span>`);
       else if (it.until) meta.push(`<span class="tag">Ends after ${keyShort(it.until)}</span>`);
       if (it.from > k) meta.push(`<span class="tag blue">Starts ${keyShort(it.from)}</span>`);
       const pz = pauseAt(it, k); if (pz) meta.push(`<span class="tag">Paused${pz.until ? ' to ' + keyShort(pz.until) : ''}</span>`);
       if (it.balance != null && it.kind !== 'expense') meta.push(`<span class="tag ${it.kind === 'debt' ? 'warn' : 'good'}">Balance ${money0(it.balance)}</span>`);
       return `<button class="item ${ended ? 'skipped' : ''}" data-act="edit-item" data-id="${it.id}"><span class="main"><span class="title">${esc(it.name)}</span><span class="meta">${meta.join('')}</span></span><span class="amt">${money(it.amount)}</span></button>`;
-    }).join(''));
+    };
+    const live = i => f !== 'active' || activeIn(i, k) ? i.amount : 0;
+    const body = kind === 'expense' ? grouped(list, live, it => row(it, true)) : list.map(it => row(it)).join('');
+    return section(title, f === 'active' ? money(list.filter(i => activeIn(i, k)).reduce((s, i) => s + i.amount, 0)) + '/mo' : '', body);
   }).join('');
   return `<div class="cycle-head"><div><h1>Regular payments</h1><div class="dates">Standing orders, direct debits and savings</div></div></div>
     <div class="stat-grid" style="margin:12px 0">
@@ -610,6 +622,7 @@ function insightsView() {
   const withIncome = shown.filter(v => v.incomeActual > 0);
   const avgOut = withIncome.length ? withIncome.reduce((s, v) => s + v.out, 0) / withIncome.length : 0;
   const saved = shown.reduce((s, v) => s + v.planned.save, 0);
+  const floatTotal = withIncome.reduce((s, v) => s + v.float, 0);
   const debts = S.items.filter(i => i.kind === 'debt' && debtNow(i) > 0);
   const debtTotal = debts.reduce((s, d) => s + debtNow(d), 0);
   // Long-term savings (ISAs etc.): what went in during the months shown, and balances entered.
@@ -629,7 +642,7 @@ function insightsView() {
     <div class="pager"><button data-act="ins-year" data-y="${year - 1}" aria-label="Previous year" ${years[0] >= year ? 'disabled style="opacity:.3"' : ''}>‹</button><button data-act="ins-year" data-y="${year + 1}" aria-label="Next year" ${year >= parseKey(cur).y ? 'disabled style="opacity:.3"' : ''}>›</button></div></div>
   <div class="stat-grid" style="margin:12px 0">
     <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with salary entered</div></div>
-    <div class="stat"><div class="l">Into ISAs in ${year}</div><div class="v">${money0(ltTotal)}</div><div class="d">${ltIn.length ? ltIn.map(x => `${esc(x.i.name)} ${money0(x.v)}`).join(' · ') : 'Mark pots as long-term in Regulars'}</div></div>
+    <div class="stat"><div class="l">Float in ${year}</div><div class="v" ${floatTotal < 0 ? 'style="color:var(--critical-ink)"' : ''}>${money0(floatTotal)}</div><div class="d">${withIncome.length ? `left over across ${withIncome.length} months · about ${money0(floatTotal / withIncome.length)} a month` : 'Enter a salary to see it'}</div></div>
     <div class="stat"><div class="l">Debt outstanding</div><div class="v">${money0(debtTotal)}</div><div class="d">cards plus payments left on finance</div></div>
     <div class="stat"><div class="l">ISA contributions to date</div><div class="v">${money0(ltAllTotal)}</div><div class="d">since ${keyLabel(first)}${ltAll.length ? ' · ' + ltAll.map(x => `${esc(x.i.name)} ${money0(x.v)}`).join(' · ') : ''}</div></div>
   </div>
@@ -639,17 +652,36 @@ function insightsView() {
     ${ui.showTable ? table : stackedColumns({ labels: keys.map(keyShort), series, line, selected: sel })}
     <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key line" style="background:var(--ink)"></i>Income</span></div>
   </div>
-  <div class="card">
-    <h2>${keyLabel(keys[sel])} by category</h2>
-    <p class="sub">Expenses only</p>
-    ${cats.length ? hbars(cats, 'var(--pot-expense)') : '<div class="empty">No data for this month.</div>'}
-  </div>
+  ${categoryCard(keys, views, sel, year)}
   ${cardsAheadCard(Array.from({ length: 12 }, (_, i) => addMonths(cur, i))) || `<div class="card"><h2>Debts</h2><p class="sub">No debt balances entered. Add a balance to a card on the Regulars tab to see when it clears.</p></div>`}
   ${potsFillingCard()}
   ${savingsBal.length ? `<div class="card"><h2>Savings balances</h2><p class="sub">As last entered</p>${hbars(savingsBal.map(s => ({ label: s.name, value: s.balance, sub: s.amount ? `+${money0(s.amount)}/mo` : '' })), 'var(--pot-save)')}</div>` : ''}
   <div class="card">
     <div class="row-between"><h2>Goals</h2><button class="btn ghost" data-act="add-goal">Add</button></div>
     ${S.goals.length ? S.goals.map(g => `<div class="goal"><button class="check ${g.done ? 'on' : ''}" data-act="goal" data-id="${g.id}" aria-pressed="${g.done}" aria-label="${esc(g.text)}">${g.done ? checkSvg : ''}</button><span style="flex:1;${g.done ? 'text-decoration:line-through;color:var(--ink-2)' : ''}">${esc(g.text)}</span><button class="icon-btn" data-act="goal-del" data-id="${g.id}" aria-label="Remove goal">×</button></div>`).join('') : '<p class="sub">No goals yet.</p>'}
+  </div>`;
+}
+
+/** Expenses by category: one month, the whole year, or a category × month table. */
+function categoryCard(keys, views, sel, year) {
+  const mode = ui.catView || 'month';
+  const perMonth = views.map(v => (v ? Object.fromEntries(byCategory(v).map(c => [c.label, c.value])) : null));
+  const totals = {};
+  for (const m of perMonth) if (m) for (const [c, x] of Object.entries(m)) totals[c] = (totals[c] || 0) + x;
+  const n = perMonth.filter(m => m && Object.keys(m).length).length || 1;
+  const yearRows = Object.entries(totals).map(([label, value]) => ({ label, value: round2(value), sub: `~${money0(value / n)}/mo` })).sort((a, b) => b.value - a.value);
+  const cats = byCategory(views[sel] || monthView(keys[sel]));
+  const toggle = `<div class="filters" role="group" aria-label="Category view" style="margin:6px 0 4px">${[['month', keyShort(keys[sel])], ['year', `All ${year}`], ['table', 'Table']].map(([k, l]) => `<button data-act="cat-view" data-v="${k}" aria-pressed="${mode === k}">${l}</button>`).join('')}</div>`;
+  let body;
+  if (mode === 'year') body = yearRows.length ? hbars(yearRows, 'var(--pot-expense)') : '<div class="empty">No data yet.</div>';
+  else if (mode === 'table') {
+    const cols = keys.map((k, i) => ({ k, i })).filter(x => perMonth[x.i]);
+    body = yearRows.length ? `<div class="table-scroll"><table class="data"><thead><tr><th>Category</th>${cols.map(x => `<th>${keyShort(x.k)}</th>`).join('')}<th>Total</th></tr></thead><tbody>${yearRows.map(r => `<tr><td>${esc(r.label)}</td>${cols.map(x => `<td class="num">${perMonth[x.i][r.label] ? money0(perMonth[x.i][r.label]) : '–'}</td>`).join('')}<td class="num"><b>${money0(r.value)}</b></td></tr>`).join('')}<tr><td><b>Total</b></td>${cols.map(x => `<td class="num"><b>${money0(Object.values(perMonth[x.i]).reduce((s, y) => s + y, 0))}</b></td>`).join('')}<td class="num"><b>${money0(yearRows.reduce((s, r) => s + r.value, 0))}</b></td></tr></tbody></table></div>` : '<div class="empty">No data yet.</div>';
+  } else body = cats.length ? hbars(cats, 'var(--pot-expense)') : '<div class="empty">No data for this month.</div>';
+  return `<div class="card">
+    <h2>Expenses by category</h2>
+    <p class="sub">${mode === 'month' ? `${keyLabel(keys[sel])}. Tap a month on the chart above to change it.` : mode === 'year' ? `January to December ${year}, with the monthly average.` : `Each month of ${year}. Scroll sideways for more months.`} Guilt-free and savings are not included.</p>
+    ${toggle}${body}
   </div>`;
 }
 
@@ -1148,6 +1180,7 @@ const handlers = {
   'ins-year': el => { ui.insightsYear = +el.dataset.y; ui.insightsSel = -1; render(); },
   'use-amount': el => { const f = el.closest('form'); f.elements.amount.value = el.dataset.v; },
   'debt-view': el => { ui.debtView = el.dataset.v; render(); },
+  'cat-view': el => { ui.catView = el.dataset.v; render(); },
   'goto-month': el => { ui.tab = 'month'; ui.month = el.dataset.k; render(); scrollTo(0, 0); },
   'line-skip': el => {
     const v = monthView(ui.month); const l = v.lines.find(x => x.id === el.dataset.id);
@@ -1345,7 +1378,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '18 (20 Dec 2026)';
+const APP_VERSION = '19 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
