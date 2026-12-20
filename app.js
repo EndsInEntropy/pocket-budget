@@ -540,6 +540,7 @@ function insightsView() {
     ${cats.length ? hbars(cats, 'var(--pot-expense)') : '<div class="empty">No data for this month.</div>'}
   </div>
   ${cardsAheadCard(Array.from({ length: 12 }, (_, i) => addMonths(cur, i))) || `<div class="card"><h2>Debts</h2><p class="sub">No debt balances entered. Add a balance to a card on the Regulars tab to see when it clears.</p></div>`}
+  ${potsFillingCard()}
   ${savingsBal.length ? `<div class="card"><h2>Savings balances</h2><p class="sub">As last entered</p>${hbars(savingsBal.map(s => ({ label: s.name, value: s.balance, sub: s.amount ? `+${money0(s.amount)}/mo` : '' })), 'var(--pot-save)')}</div>` : ''}
   <div class="card">
     <div class="row-between"><h2>Goals</h2><button class="btn ghost" data-act="add-goal">Add</button></div>
@@ -651,7 +652,6 @@ function aheadView() {
     }
     return { i, amount: +e.amount, color: PAY_COLORS[e.pay], label: short, tip, tail, ramp };
   });
-  const potPlans = upcoming.filter(e => e.pay === 'pot');
   const sv = views[sel];
   const reasons = monthReasons(sv, typical);
   const lowest = views.reduce((a, b) => (b.float < a.float ? b : a));
@@ -667,17 +667,22 @@ function aheadView() {
     ${ui.showTable ? table : bars.length ? planTimeline({ labels: keys.map(keyShort), bars }) : '<div class="empty">Nothing planned in the next 12 months yet. Tap + to add a holiday, a big cost or a card purchase.</div>'}
     <div class="legend" style="margin-top:8px"><span><i class="key" style="background:${PAY_COLORS.pot}"></i>From a savings pot</span><span><i class="key" style="background:${PAY_COLORS.card}"></i>On a credit card</span><span><i class="key" style="background:${PAY_COLORS.month}"></i>From that month's budget</span></div>
   </div>
-  ${potPlans.length ? `<div class="card"><h2>Pots filling up</h2><p class="sub">Each pot's forecast balance up to the plan, against what you need.</p>${potPlans.map(e => {
+  <div class="section-title"><h3>Your plans</h3><span class="total">${money0(plans.reduce((s, e) => s + +e.amount, 0))}</span></div>
+  ${plans.length ? plans.map(planCard).join('') : '<div class="card empty">Nothing planned yet. Add a holiday, Christmas, a car bill or anything else big that you know is coming.</div>'}
+  ${past.length ? `<div class="section-title"><h3>Past plans</h3><span></span></div><div class="list">${past.map(eventRow).join('')}</div>` : ''}
+  <button class="fab" data-act="add-event" aria-label="Plan a big expense">+</button>`;
+}
+
+function potsFillingCard() {
+  const cur = currentKey(); const end = addMonths(cur, 11);
+  const potPlans = S.events.filter(e => e.pay === 'pot' && e.month >= cur && e.month <= end).sort((x, y2) => x.month.localeCompare(y2.month));
+  return potPlans.length ? `<div class="card"><h2>Pots filling up</h2><p class="sub">Each pot's forecast balance up to the plan, against what you need.</p>${potPlans.map(e => {
     const s = potSeries(e);
     const st = planStatus(e);
     return `<div style="margin-top:12px"><div class="row-between"><b>${esc(e.name)}</b><span class="status ${st.onTrack ? 'ok' : 'bad'}">${st.onTrack ? '✓ On track' : `▼ ${money0(st.short)} short`}</span></div>
       <p class="small muted" style="margin:2px 0 4px">${esc(potName(e.potId))} · ${money0(st.have)} of ${money0(e.amount)} by ${keyLabel(e.month)}</p>
       ${lineArea({ labels: s.map(x => keyShort(x.k)), values: s.map(x => x.v), color: PAY_COLORS.pot, height: 110, tickEvery: s.length > 7 ? 2 : 1, target: +e.amount, targetLabel: 'Need ' + money0(e.amount) })}</div>`;
-  }).join('')}</div>` : ''}
-  <div class="section-title"><h3>Your plans</h3><span class="total">${money0(plans.reduce((s, e) => s + +e.amount, 0))}</span></div>
-  ${plans.length ? plans.map(planCard).join('') : '<div class="card empty">Nothing planned yet. Add a holiday, Christmas, a car bill or anything else big that you know is coming.</div>'}
-  ${past.length ? `<div class="section-title"><h3>Past plans</h3><span></span></div><div class="list">${past.map(eventRow).join('')}</div>` : ''}
-  <button class="fab" data-act="add-event" aria-label="Plan a big expense">+</button>`;
+  }).join('')}</div>` : '';
 }
 
 function cardsAheadCard(keys) {
@@ -1185,7 +1190,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '10 (20 Dec 2026)';
+const APP_VERSION = '11 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
