@@ -28,7 +28,16 @@ function normalise(d) {
     }
     d.flags.holidayPot = true;
   }
-  d.version = 2;
+  // v3: a pot that exists only to fund plans ends with its last plan, so it stops showing afterwards.
+  if (!d.flags.planPotsEnd) {
+    for (const it of d.items) {
+      if (it.kind !== 'saving' || it.amount || it.balance || /holiday/i.test(it.name)) continue;
+      const evs = d.events.filter(e => e.pay === 'pot' && e.potId === it.id);
+      if (evs.length) { it.planPot = true; it.until = evs.map(e => e.month).sort().at(-1); }
+    }
+    d.flags.planPotsEnd = true;
+  }
+  d.version = 3;
   return d;
 }
 // currentKey() needs S.settings; during load S isn't set yet.
@@ -175,6 +184,14 @@ function planStatus(e) {
   return { pot, have, short, monthsLeft, perMonth: perMonth != null ? Math.max(0, perMonth) : null, onTrack: short <= 0.5 };
 }
 
+/** A pot made for plans ends in the month of its last plan, so it drops out of the months after. */
+function syncPlanPots() {
+  for (const it of S.items) {
+    if (!it.planPot) continue;
+    const months = S.events.filter(e => e.pay === 'pot' && e.potId === it.id).map(e => e.month).sort();
+    if (months.length) it.until = months.at(-1);
+  }
+}
 /** Remove a plan's monthly transfers. */
 function clearFunding(e) {
   for (const m of Object.values(S.months)) m.moves = m.moves.filter(mv => mv.planId !== e.id);
@@ -348,9 +365,11 @@ function section(title, total, body, extra = '') {
 function monthTab() {
   const k = ui.month;
   const v = monthView(k);
-  const savings = v.lines.filter(l => l.pot === 'save');
-  const debts = v.lines.filter(l => l.kind === 'debt');
-  const exp = [...v.lines.filter(l => l.kind === 'expense'), ...v.extras.filter(x => x.pot === 'expense')]
+  // Lines with nothing in them this month (e.g. an empty pot) only add clutter.
+  const shown = l => l.effective > 0 || l.planned > 0 || l.moved || l.added || l.overridden || l.skip || l.paused;
+  const savings = v.lines.filter(l => l.pot === 'save' && shown(l));
+  const debts = v.lines.filter(l => l.kind === 'debt' && shown(l));
+  const exp = [...v.lines.filter(l => l.kind === 'expense' && shown(l)), ...v.extras.filter(x => x.pot === 'expense')]
     .sort((a, b) => ((a.skip || a.paused) - (b.skip || b.paused)) || (b.effective - a.effective));
   const tot = arr => money(arr.reduce((s, l) => s + l.effective, 0));
   const incomeRows = v.projected
@@ -523,7 +542,7 @@ function monthReasons(v, typical) {
     if (l.added) r.push({ text: `${money0(l.added)} moved into ${l.name}`, amount: l.added });
     if (l.it.from === v.k && v.k !== currentKey()) r.push({ text: `${l.name} starts`, amount: l.effective });
   }
-  for (const it of S.items) if (it.until && addMonths(it.until, 1) === v.k) r.push({ text: `${it.name} has ended`, amount: -it.amount });
+  for (const it of S.items) if (it.until && it.amount && !it.planPot && addMonths(it.until, 1) === v.k) r.push({ text: `${it.name} has ended`, amount: -it.amount });
   if (Math.abs(v.out - typical) > 1 && !r.length) r.push({ text: 'Mixed small changes', amount: v.out - typical });
   return r;
 }
@@ -844,7 +863,10 @@ const handlers = {
   },
   'add-event': el => eventSheet(null, el.dataset.month),
   event: el => eventSheet(el.dataset.id),
-  'event-del': el => { snapshot(); const e = S.events.find(x => x.id === el.dataset.id); clearFunding(e); S.events = S.events.filter(x => x !== e); commit('Plan and its monthly transfers removed', true); },
+  'event-del': el => { snapshot(); const e = S.events.find(x => x.id === el.dataset.id); clearFunding(e); S.events = S.events.filter(x => x !== e); syncPlanPots();
+    const pot = S.items.find(i => i.id === e.potId);
+    if (pot?.planPot && !S.events.some(x => x.potId === pot.id) && !pot.amount && !pot.balance) S.items = S.items.filter(i => i !== pot);
+    commit('Plan and its monthly transfers removed', true); },
   'event-type': el => {
     const f = el.closest('form'); const t = EVENT_TYPES[el.dataset.type];
     const F = f.elements;
@@ -944,7 +966,7 @@ const forms = {
       if (potId === '__new' || !potId) {
         const name = (fd.get('newPot') || '').trim() || `${data.name} fund`;
         potId = uid();
-        S.items.push({ id: potId, name, kind: 'saving', category: 'Savings', amount: 0, from: currentKey(), until: null, pauses: [] });
+        S.items.push({ id: potId, name, kind: 'saving', category: 'Savings', amount: 0, from: currentKey(), until: data.month, pauses: [], planPot: true });
       }
       data.potId = potId;
     }
@@ -953,6 +975,7 @@ const forms = {
     if (data.autoFund && data.fundFrom === data.potId) return toast('Pick a different pot to take the money from');
     let e;
     if (id) { e = S.events.find(x => x.id === id); Object.assign(e, data); } else { e = { id: uid(), ...data }; S.events.push(e); }
+    syncPlanPots();
     const shortfall = applyFunding(e);
     const fi = fundingInfo(e); const st = planStatus(e);
     let msg = id ? 'Plan saved' : 'Plan added';
