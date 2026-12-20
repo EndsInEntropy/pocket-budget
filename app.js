@@ -646,16 +646,10 @@ function aheadView() {
   const past = S.events.filter(e => e.month < cur);
   const table = `<table class="data"><thead><tr><th>Month</th><th>Plan</th><th>Cost</th><th>Paid</th></tr></thead><tbody>${upcoming.map(e => `<tr><td>${keyShort(e.month)}</td><td style="text-align:left">${esc(e.name)}</td><td class="num">${money0(e.amount)}</td><td>${e.pay === 'pot' ? 'Pot' : e.pay === 'card' ? 'Card' : 'Budget'}</td></tr>`).join('') || '<tr><td colspan="4">Nothing planned</td></tr>'}</tbody></table>`;
   return `<div class="cycle-head"><div><h1>Year ahead</h1><div class="dates">${keyLabel(keys[0])} to ${keyLabel(keys[11])}</div></div></div>
-  <div class="stat-grid" style="margin:12px 0">
-    <div class="stat"><div class="l">Income, 12 months</div><div class="v">${money0(projIncome)}</div><div class="d">${views.filter(v => v.projected).length} month${views.filter(v => v.projected).length === 1 ? '' : 's'} projected at ${money0(notionalIncome())}</div></div>
-    <div class="stat"><div class="l">Planned big costs</div><div class="v">${money0(bigTotal)}</div><div class="d">${plans.length} plan${plans.length === 1 ? '' : 's'} coming up</div></div>
-    <div class="stat"><div class="l">Tightest month</div><div class="v" style="${lowest.float < 0 ? 'color:var(--critical-ink)' : ''}">${money0(lowest.float)}</div><div class="d">float in ${keyLabel(lowest.k)}</div></div>
-    <div class="stat"><div class="l">Typical month out</div><div class="v">${money0(typical)}</div><div class="d">middle of the next 12</div></div>
-  </div>
   <div class="card">
     <div class="row-between"><h2>Plan timeline</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
     <p class="sub">Each plan in its month, sized by cost. Card spending trails off until it's paid. Tap a bar for details.</p>
-    ${ui.showTable ? table : bars.length ? planTimeline({ labels: keys.map(keyShort), bars, selected: sel }) : '<div class="empty">Nothing planned in the next 12 months yet. Tap + to add a holiday, a big cost or a card purchase.</div>'}
+    ${ui.showTable ? table : bars.length ? planTimeline({ labels: keys.map(keyShort), bars }) : '<div class="empty">Nothing planned in the next 12 months yet. Tap + to add a holiday, a big cost or a card purchase.</div>'}
     <div class="legend" style="margin-top:8px"><span><i class="key" style="background:${PAY_COLORS.pot}"></i>From a savings pot</span><span><i class="key" style="background:${PAY_COLORS.card}"></i>On a credit card</span><span><i class="key" style="background:${PAY_COLORS.month}"></i>From that month's budget</span></div>
   </div>
   ${potPlans.length ? `<div class="card"><h2>Pots filling up</h2><p class="sub">Each pot's forecast balance up to the plan, against what you need.</p>${potPlans.map(e => {
@@ -665,12 +659,6 @@ function aheadView() {
       <p class="small muted" style="margin:2px 0 4px">${esc(potName(e.potId))} · ${money0(st.have)} of ${money0(e.amount)} by ${keyLabel(e.month)}</p>
       ${lineArea({ labels: s.map(x => keyShort(x.k)), values: s.map(x => x.v), color: PAY_COLORS.pot, height: 110, tickEvery: s.length > 7 ? 2 : 1, target: +e.amount, targetLabel: 'Need ' + money0(e.amount) })}</div>`;
   }).join('')}</div>` : ''}
-  <div class="card">
-    <div class="row-between"><h2>${keyLabel(sv.k)}</h2><button class="btn ghost" data-act="goto-month" data-k="${sv.k}">Open month</button></div>
-    <p class="sub">Out ${money0(sv.out)} · float ${money0(sv.float)}${sv.projected ? ' · projected salary' : ''}</p>
-    ${reasons.length ? `<div class="reasons">${reasons.map(r => `<div class="row-between small" style="padding:6px 0;border-top:1px solid var(--grid)"><span>${esc(r.text)}</span><span class="num">${r.amount ? (r.amount > 0 ? '+' : '−') + money0(Math.abs(r.amount)) : ''}</span></div>`).join('')}</div>` : '<p class="small muted" style="margin:0">A typical month, nothing unusual planned.</p>'}
-    <button class="btn secondary block" style="margin-top:12px" data-act="add-event" data-month="${sv.k}">+ Plan something in ${LONG[parseKey(sv.k).m]}</button>
-  </div>
   <div class="section-title"><h3>Your plans</h3><span class="total">${money0(plans.reduce((s, e) => s + +e.amount, 0))}</span></div>
   ${plans.length ? plans.map(planCard).join('') : '<div class="card empty">Nothing planned yet. Add a holiday, Christmas, a car bill or anything else big that you know is coming.</div>'}
   ${past.length ? `<div class="section-title"><h3>Past plans</h3><span></span></div><div class="list">${past.map(eventRow).join('')}</div>` : ''}
@@ -1162,7 +1150,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '8 (20 Dec 2026)';
+const APP_VERSION = '9 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
