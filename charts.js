@@ -203,7 +203,16 @@ export function planTimeline({ labels, bars, height = 220, onSelectAttr = 'data-
     const total = bw * list.length + gap * (list.length - 1);
     list.forEach((b, k) => placed.push({ ...b, bx: x(+i) - total / 2 + k * (bw + gap), bw }));
   }
-  // Tails first so bars sit on top.
+  // Ramps (pot filling up before the plan) and tails (card balance after) go under the bars.
+  placed.forEach((b, idx) => {
+    if (!b.ramp || !b.ramp.length) return;
+    const gid = `ramp${idx}`;
+    defs += `<linearGradient id="${gid}" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="${b.color}" stop-opacity=".04"/><stop offset="1" stop-color="${b.color}" stop-opacity=".45"/></linearGradient>`;
+    const pts = [...b.ramp.map(t => [x(t.i), y(t.v)]), [b.bx, y(b.ramp.at(-1).v)]];
+    const line = pts.map((pt, k) => (k ? 'L' : 'M') + pt[0].toFixed(1) + ',' + pt[1].toFixed(1)).join('');
+    out += `<path d="${line}L${b.bx.toFixed(1)},${y(0)}L${pts[0][0].toFixed(1)},${y(0)}Z" fill="url(#${gid})"/>`;
+    out += `<path d="${line}" fill="none" stroke="${b.color}" stroke-width="1.5" stroke-opacity=".5" stroke-linecap="round"/>`;
+  });
   placed.forEach((b, idx) => {
     if (!b.tail || !b.tail.length) return;
     const gid = `tail${idx}`;

@@ -119,7 +119,8 @@ function notionalIncome() {
   return round2(last.reduce((s, i) => s + (+i.amount || 0), 0));
 }
 const savingPots = () => S.items.filter(i => i.kind === 'saving');
-const cards = () => S.items.filter(i => i.kind === 'debt');
+// Debts still running (an ended card isn't offered for new spending).
+const cards = () => S.items.filter(i => i.kind === 'debt' && (!i.until || i.until >= currentKey()));
 
 /**
  * Forecast a card's balance at the end of each month from now: today's balance, plus
@@ -223,8 +224,8 @@ function planStatus(e) {
   const cur = currentKey();
   if (e.pay !== 'pot') return null;
   const pot = S.items.find(i => i.id === e.potId);
-  // Saving starts from next pay cycle: this month's money is usually already committed.
-  const start = addMonths(cur, 1);
+  // Saving starts from the month chosen on the plan (default next pay cycle: this month's money is usually committed).
+  const start = fundStartOf(e);
   const monthsLeft = Math.max(0, (parseKey(e.month).y - parseKey(start).y) * 12 + parseKey(e.month).m - parseKey(start).m);
   let have = pot?.balance > 0 ? pot.balance : 0;
   for (let k = cur; k < e.month; k = addMonths(k, 1)) {
@@ -248,6 +249,11 @@ function syncPlanPots() {
     if (months.length) it.until = months.at(-1);
   }
 }
+/** First month a plan's monthly saving goes in: the plan's chosen start, never before next month. */
+function fundStartOf(e) {
+  const next = addMonths(currentKey(), 1);
+  return e.fundStart && e.fundStart > next ? e.fundStart : next;
+}
 /** Remove a plan's monthly transfers. */
 function clearFunding(e) {
   for (const m of Object.values(S.months)) m.moves = m.moves.filter(mv => mv.planId !== e.id);
@@ -264,7 +270,7 @@ function applyFunding(e) {
   if (!st || st.onTrack || !st.perMonth) return 0;
   let shortfall = 0;
   const pot = S.items.find(i => i.id === e.potId);
-  for (let k = addMonths(currentKey(), 1); k < e.month; k = addMonths(k, 1)) {
+  for (let k = fundStartOf(e); k < e.month; k = addMonths(k, 1)) {
     if (pot && !activeIn(pot, k)) { if (pot.from > k) pot.from = k; else continue; }
     let amount = st.perMonth;
     if (e.fundFrom && e.fundFrom !== 'float') {
@@ -494,7 +500,9 @@ function planView() {
 }
 
 function insightsView() {
-  const cur = currentKey();
+  // End on this pay cycle, or on a later one you've already entered a salary for (budgeting ahead).
+  const latestPaid = Object.keys(S.months).filter(k => S.months[k].income.some(i => +i.amount > 0)).sort().at(-1);
+  const cur = latestPaid && latestPaid > currentKey() ? latestPaid : currentKey();
   const keys = Array.from({ length: 12 }, (_, i) => addMonths(cur, i - 11));
   const views = keys.map(monthView);
   const sel = ui.insightsSel >= 0 ? ui.insightsSel : 11;
@@ -615,10 +623,15 @@ function aheadView() {
     const i = keys.indexOf(e.month);
     const short = e.name.length > 11 ? e.name.slice(0, 10) + '…' : e.name;
     let tip = `<b>${esc(e.name)}</b> · ${money0(e.amount)}<br>${keyLabel(e.month)} · ${esc(e.category)}<br>`;
-    let tail;
+    let tail, ramp;
     if (e.pay === 'pot') {
       const st = planStatus(e);
       tip += `From ${esc(potName(e.potId))}<br>${st ? (st.onTrack ? '✓ On track, ' : `▼ ${money0(st.short)} short, `) + `${money0(st.have)} saved by then` : ''}`;
+      // Build-up ramp: the pot's forecast balance in the months leading to the plan.
+      const ser = potSeries(e).filter(x => x.k < e.month);
+      const firstGrow = ser.findIndex((x, j) => j > 0 && x.v > ser[j - 1].v);
+      ramp = ser.slice(Math.max(0, firstGrow - 1)).map(x => ({ i: keys.indexOf(x.k), v: Math.min(+e.amount, x.v) })).filter(x => x.i >= 0);
+      tip += `<br>Saving from ${keyLabel(fundStartOf(e))}`;
     } else if (e.pay === 'card') {
       const fc = cardForecast(e.cardId, 120);
       const at = fc.find(x => x.k === e.month);
@@ -626,7 +639,9 @@ function aheadView() {
       tip += `On ${esc(cardName(e.cardId))}<br>Balance after ${money0(at?.bal || 0)}<br>${clears ? 'Clears by ' + keyLabel(clears) : 'No clear date at current payments'}`;
       tail = [];
       for (let j = i + 1; j < 12; j++) {
-        const v = Math.min(+e.amount, fc.find(x => x.k === keys[j])?.bal ?? 0);
+        // This purchase's share of what's left on the card, shrinking as payments come off.
+        const balK = fc.find(x => x.k === keys[j])?.bal ?? 0;
+        const v = at?.bal > 0 ? round2(+e.amount * Math.min(1, balK / at.bal)) : 0;
         tail.push({ i: j, v });
         if (v <= 0) break;
       }
@@ -634,7 +649,7 @@ function aheadView() {
     } else {
       tip += `From ${LONG[parseKey(e.month).m]}'s budget`;
     }
-    return { i, amount: +e.amount, color: PAY_COLORS[e.pay], label: short, tip, tail };
+    return { i, amount: +e.amount, color: PAY_COLORS[e.pay], label: short, tip, tail, ramp };
   });
   const potPlans = upcoming.filter(e => e.pay === 'pot');
   const sv = views[sel];
@@ -648,7 +663,7 @@ function aheadView() {
   return `<div class="cycle-head"><div><h1>Year ahead</h1><div class="dates">${keyLabel(keys[0])} to ${keyLabel(keys[11])}</div></div></div>
   <div class="card">
     <div class="row-between"><h2>Plan timeline</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
-    <p class="sub">Each plan in its month, sized by cost. Card spending trails off until it's paid. Tap a bar for details.</p>
+    <p class="sub">Each plan in its month, sized by cost. Pots fill up towards their plan, and card spending trails off until it's paid. Tap a bar for details.</p>
     ${ui.showTable ? table : bars.length ? planTimeline({ labels: keys.map(keyShort), bars }) : '<div class="empty">Nothing planned in the next 12 months yet. Tap + to add a holiday, a big cost or a card purchase.</div>'}
     <div class="legend" style="margin-top:8px"><span><i class="key" style="background:${PAY_COLORS.pot}"></i>From a savings pot</span><span><i class="key" style="background:${PAY_COLORS.card}"></i>On a credit card</span><span><i class="key" style="background:${PAY_COLORS.month}"></i>From that month's budget</span></div>
   </div>
@@ -668,15 +683,28 @@ function aheadView() {
 function cardsAheadCard(keys) {
   const list = cards().filter(c => (c.balance > 0) || S.events.some(e => e.pay === 'card' && e.cardId === c.id && e.month >= keys[0]));
   if (!list.length) return '';
-  return `<div class="card"><h2>Debts</h2><p class="sub">Card balances for the next 12 months, from today's balance, planned card spending and your monthly payments. No interest included.</p>
-    ${list.map(c => {
-      const fc = cardForecast(c.id, 12);
-      const peak = fc.reduce((a, b) => (b.bal > a.bal ? b : a));
-      const clears = cardClears(c.id, cardForecast(c.id, 120));
-      return `<div style="margin-top:14px"><div class="row-between"><b>${esc(c.name)}</b><span class="small muted">${c.amount ? money0(c.amount) + '/month' : 'no payment set'}</span></div>
-        <p class="small muted" style="margin:2px 0 6px">Peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${clears ? `clear by ${keyLabel(clears)}` : c.amount ? 'won\'t clear within 10 years' : 'set a payment to see when it clears'}${c.balance == null ? ' · today\'s balance not entered' : ''}</p>
+  const view = ui.debtView || 'all';
+  const fcs = list.map(c => ({ c, fc: cardForecast(c.id, 12), clears: cardClears(c.id, cardForecast(c.id, 120)) }));
+  const nowTotal = list.reduce((s, c) => s + (+c.balance || 0), 0);
+  const toggle = `<div class="filters" role="group" aria-label="Debt view" style="margin:6px 0 4px">${[['all', 'All debts'], ['each', 'Each card']].map(([k, l]) => `<button data-act="debt-view" data-v="${k}" aria-pressed="${view === k}">${l}</button>`).join('')}</div>`;
+  let body;
+  if (view === 'all') {
+    const total = fcs[0].fc.map((x, i) => ({ k: x.k, bal: round2(fcs.reduce((s, f) => s + f.fc[i].bal, 0)) }));
+    const peak = total.reduce((a2, b2) => (b2.bal > a2.bal ? b2 : a2));
+    const last = fcs.map(f => f.clears).every(Boolean) ? fcs.map(f => f.clears).sort().at(-1) : null;
+    body = `<div class="row-between" style="margin-top:8px"><span class="hero-label">Total owed now</span><span class="num" style="font-size:22px;font-weight:650">${money0(nowTotal)}</span></div>
+      <p class="small muted" style="margin:2px 0 6px">Peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${last ? `all clear by ${keyLabel(last)}` : 'not all cleared at current payments'}</p>
+      ${lineArea({ labels: total.map(x => keyShort(x.k)), values: total.map(x => x.bal), color: 'var(--debt)', height: 140, tickEvery: 2 })}
+      <div style="margin-top:10px">${fcs.map(({ c, clears }) => `<div class="row-between small" style="padding:7px 0;border-top:1px solid var(--grid)"><span>${esc(c.name)}<br><span class="muted tiny">${c.amount ? money0(c.amount) + '/month' : 'no payment set'}${clears ? ' · clear by ' + keyLabel(clears) : ''}</span></span><span class="num" style="font-weight:600">${c.balance != null ? money0(c.balance) : '<span class="muted">not entered</span>'}</span></div>`).join('')}</div>`;
+  } else {
+    body = fcs.map(({ c, fc, clears }) => {
+      const peak = fc.reduce((a2, b2) => (b2.bal > a2.bal ? b2 : a2));
+      return `<div style="margin-top:14px"><div class="row-between"><b>${esc(c.name)}</b><span class="num" style="font-weight:650">${c.balance != null ? 'Now ' + money0(c.balance) : '<span class="muted small">Balance not entered</span>'}</span></div>
+        <p class="small muted" style="margin:2px 0 6px">${c.amount ? money0(c.amount) + '/month' : 'No payment set'} · peaks at ${money0(peak.bal)} in ${keyLabel(peak.k)} · ${clears ? `clear by ${keyLabel(clears)}` : c.amount ? 'won\'t clear within 10 years' : 'set a payment to see when it clears'}</p>
         ${lineArea({ labels: fc.map(x => keyShort(x.k)), values: fc.map(x => x.bal), color: 'var(--debt)', height: 130, tickEvery: 2 })}</div>`;
-    }).join('')}</div>`;
+    }).join('');
+  }
+  return `<div class="card"><h2>Debts</h2><p class="sub">Next 12 months from today's balances, planned card spending and your monthly payments. No interest included.</p>${toggle}${body}</div>`;
 }
 
 function eventSheet(id, month, { fundNow = false } = {}) {
@@ -709,7 +737,8 @@ function eventSheet(id, month, { fundNow = false } = {}) {
         <option value="__new" ${!e.potId ? 'selected' : ''}>A new pot…</option></select></label>
       <label class="field newpot-field" ${e.pay === 'pot' && !e.potId ? '' : 'hidden'}><span>New pot name</span><input name="newPot" placeholder="e.g. Christmas fund"></label>
       <div class="fund-fields" ${e.pay === 'pot' ? '' : 'hidden'}>
-        <label class="toggle"><input type="checkbox" name="autoFund" ${(id ? e.autoFund || fundNow : true) ? 'checked' : ''}><span><b>Start saving for it now</b><br><span class="muted small">Moves the amount needed into the pot every pay cycle from ${keyLabel(addMonths(cur, 1))} until the month before.</span></span></label>
+        <label class="toggle"><input type="checkbox" name="autoFund" ${(id ? e.autoFund || fundNow : true) ? 'checked' : ''}><span><b>Start saving for it now</b><br><span class="muted small">Moves the amount needed into the pot every pay cycle, from the month you choose until the month before.</span></span></label>
+        <label class="field fundstart-field"><span>Start saving from</span><select name="fundStart">${Array.from({ length: 23 }, (_, i) => addMonths(cur, i + 1)).map(k => `<option value="${k}" ${k === fundStartOf(e) ? 'selected' : ''}>${keyLabel(k)}</option>`).join('')}</select></label>
         <label class="field fundfrom-field"><span>Take the money from</span><select name="fundFrom">
           <option value="float" ${(e.fundFrom || 'float') === 'float' ? 'selected' : ''}>My float (spare money each month)</option>
           ${pots.map(p => `<option value="${p.id}" ${p.id === e.fundFrom ? 'selected' : ''}>${esc(p.name)}${p.amount ? ` (${money0(p.amount)}/month)` : ''}</option>`).join('')}
@@ -969,6 +998,7 @@ const handlers = {
     const e = S.events.find(x => x.id === el.dataset.id); if (!e) return;
     eventSheet(e.id, null, { fundNow: true });
   },
+  'debt-view': el => { ui.debtView = el.dataset.v; render(); },
   'goto-month': el => { ui.tab = 'month'; ui.month = el.dataset.k; render(); scrollTo(0, 0); },
   'line-skip': el => {
     const v = monthView(ui.month); const l = v.lines.find(x => x.id === el.dataset.id);
@@ -1066,6 +1096,7 @@ const forms = {
     }
     data.autoFund = pay === 'pot' && fd.get('autoFund') === 'on';
     data.fundFrom = fd.get('fundFrom') || 'float';
+    data.fundStart = fd.get('fundStart') || undefined;
     if (data.autoFund && data.fundFrom === data.potId) return toast('Pick a different pot to take the money from');
     let e;
     if (id) { e = S.events.find(x => x.id === id); Object.assign(e, data); } else { e = { id: uid(), ...data }; S.events.push(e); }
@@ -1122,7 +1153,11 @@ function syncEventForm(f) {
   // Live preview of the monthly amount needed.
   const prev = f.querySelector('.fund-preview');
   const amount = num(F.amount.value), month = F.month.value;
-  const start = addMonths(currentKey(), 1);
+  const start = F.fundStart.value || addMonths(currentKey(), 1);
+  // Keep the start-month choices before the plan's month.
+  [...F.fundStart.options].forEach(o => { o.hidden = o.value >= month; });
+  if (F.fundStart.value >= month) F.fundStart.value = addMonths(currentKey(), 1);
+  f.querySelector('.fundstart-field').hidden = !F.autoFund.checked;
   const n = (parseKey(month).y - parseKey(start).y) * 12 + parseKey(month).m - parseKey(start).m;
   if (!pot || !F.autoFund.checked || !(amount > 0)) { prev.textContent = ''; return; }
   if (n <= 0) { prev.textContent = 'This is too soon to save for month by month. Move money in from the Budget tab instead.'; return; }
@@ -1150,7 +1185,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '9 (20 Dec 2026)';
+const APP_VERSION = '10 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
