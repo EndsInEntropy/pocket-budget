@@ -116,8 +116,8 @@ export function lineArea({ labels, values, color, height = 160, tickEvery = 1 })
   const x = i => padL + (values.length < 2 ? iw / 2 : iw * i / (values.length - 1));
   const y = v => padT + ih - v / ymax * ih;
   let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Line chart">`;
-  for (let t = 0; t <= 3; t++) {
-    const v = ymax / 3 * t;
+  for (let t = 0; t <= 4; t++) {
+    const v = ymax / 4 * t;
     out += `<line class="${t ? 'grid' : 'base'}" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/><text x="${padL - 6}" y="${y(v) + 3.5}" text-anchor="end">${compact(v)}</text>`;
   }
   const d = values.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
