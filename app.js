@@ -1,4 +1,4 @@
-import { esc, money, money0, segBar, hbars, stackedColumns, lineArea } from './charts.js';
+import { esc, money, money0, segBar, hbars, stackedColumns, lineArea, multiLine } from './charts.js';
 
 /* ---------------- storage ---------------- */
 const KEY = 'pocket-budget.v1';
@@ -498,11 +498,6 @@ function insightsView() {
   const savingsBal = S.items.filter(i => i.kind === 'saving' && i.balance > 0);
   const table = `<table class="data"><thead><tr><th>Month</th><th>In</th><th>Exp.</th><th>G-free</th><th>Save</th><th>Float</th></tr></thead><tbody>${views.map(v => `<tr><td>${keyShort(v.k)}</td><td class="num">${money0(v.income)}</td><td class="num">${money0(v.planned.expense)}</td><td class="num">${money0(v.planned.guilt)}</td><td class="num">${money0(v.planned.save)}</td><td class="num">${money0(v.float)}</td></tr>`).join('')}</tbody></table>`;
   const cats = byCategory(sv);
-  const debtRows = debts.map(d => {
-    const clears = cardClears(d.id, cardForecast(d.id, 120));
-    const sub = !d.amount ? 'No regular payment set' : clears ? `${money0(d.amount)}/month · clear by ${keyLabel(clears)}` : `${money0(d.amount)}/month · won't clear within 10 years`;
-    return { label: d.name, value: d.balance, sub };
-  });
   return `<div class="cycle-head"><div><h1>Insights</h1><div class="dates">Last 12 pay cycles</div></div></div>
   <div class="stat-grid" style="margin:12px 0">
     <div class="stat"><div class="l">Average out per month</div><div class="v">${money0(avgOut)}</div><div class="d">across ${withIncome.length} months with salary entered</div></div>
@@ -521,11 +516,7 @@ function insightsView() {
     <p class="sub">Expenses only</p>
     ${cats.length ? hbars(cats, 'var(--pot-expense)') : '<div class="empty">No data for this month.</div>'}
   </div>
-  <div class="card">
-    <h2>Debts</h2>
-    <p class="sub">Outstanding balances and when they'd clear at the current payment</p>
-    ${debtRows.length ? hbars(debtRows, 'var(--debt)') : '<div class="empty small">No debt balances entered. Add a balance to a debt on the Regulars tab.</div>'}
-  </div>
+  ${cardsAheadCard(Array.from({ length: 12 }, (_, i) => addMonths(cur, i))) || `<div class="card"><h2>Debts</h2><p class="sub">No debt balances entered. Add a balance to a card on the Regulars tab to see when it clears.</p></div>`}
   ${savingsBal.length ? `<div class="card"><h2>Savings balances</h2><p class="sub">As last entered</p>${hbars(savingsBal.map(s => ({ label: s.name, value: s.balance, sub: s.amount ? `+${money0(s.amount)}/mo` : '' })), 'var(--pot-save)')}</div>` : ''}
   <div class="card">
     <div class="row-between"><h2>Goals</h2><button class="btn ghost" data-act="add-goal">Add</button></div>
@@ -605,18 +596,14 @@ function aheadView() {
   const outs = views.map(v => v.out).slice().sort((a, b) => a - b);
   const typical = outs[Math.floor(outs.length / 2)];
   const series = [
-    { name: 'Expenses', color: 'var(--pot-expense)', values: views.map(v => round2(v.planned.expense - v.big)) },
+    { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null), dashed: views.map(v => v.projected) },
+    { name: 'Expenses', color: 'var(--pot-expense)', values: views.map(v => v.planned.expense) },
     { name: 'Guilt-free', color: 'var(--pot-guilt)', values: views.map(v => v.planned.guilt) },
     { name: 'Savings', color: 'var(--pot-save)', values: views.map(v => v.planned.save) },
-    { name: 'Planned big costs', color: 'var(--big)', values: views.map(v => v.big) },
   ];
-  const line = { name: 'Income', color: 'var(--ink)', values: views.map(v => v.income || null), dashed: views.map(v => v.projected) };
-  // Label the three biggest spikes with what's causing them.
-  const spikes = views.map((v, i) => ({ i, v, over: v.out - typical })).filter(s => s.over > 50 || s.v.events.length).sort((a, b) => b.over - a.over);
-  const notes = spikes.slice(0, 3).map(s => {
-    const why = s.v.events[0]?.name || monthReasons(s.v, typical).sort((a, b) => b.amount - a.amount)[0]?.text || '';
-    return { i: s.i, text: why.length > 12 ? why.slice(0, 11) + '…' : why };
-  }).filter(n => n.text);
+  // Months with any plan get highlighted; the plans themselves go in the tooltip.
+  const marks = views.map((v, i) => (v.events.length ? i : -1)).filter(i => i >= 0);
+  const tips = views.map(v => v.events.length ? '<hr style="border:0;border-top:1px solid rgba(255,255,255,.25);margin:6px 0">' + v.events.map(e => `◆ <b>${esc(e.name)}</b> ${money0(e.amount)}<br><span style="opacity:.8">${e.pay === 'pot' ? 'from ' + esc(potName(e.potId)) : e.pay === 'card' ? 'on ' + esc(cardName(e.cardId)) : 'in this month\'s expenses'}</span>`).join('<br>') : '');
   const sv = views[sel];
   const reasons = monthReasons(sv, typical);
   const lowest = views.reduce((a, b) => (b.float < a.float ? b : a));
@@ -633,10 +620,10 @@ function aheadView() {
     <div class="stat"><div class="l">Typical month out</div><div class="v">${money0(typical)}</div><div class="d">middle of the next 12</div></div>
   </div>
   <div class="card">
-    <div class="row-between"><h2>Outgoings by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
-    <p class="sub">Spikes are labelled. Dashed income means projected salary. Tap a month to see what's in it.</p>
-    ${ui.showTable ? table : stackedColumns({ labels: keys.map(keyShort), series, line, selected: sel, onSelectAttr: 'data-ahead', notes, height: 240 })}
-    <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key line" style="background:var(--ink)"></i>Income</span></div>
+    <div class="row-between"><h2>Month by month</h2><button class="btn ghost table-toggle" data-act="toggle-table">${ui.showTable ? 'Show chart' : 'Show table'}</button></div>
+    <p class="sub">Tap a month for details. Dashed income is projected salary.</p>
+    ${ui.showTable ? table : multiLine({ labels: keys.map(keyShort), series, marks, tips, selected: sel, onSelectAttr: 'data-ahead' })}
+    <div class="legend" style="margin-top:8px">${series.map(s => `<span><i class="key line" style="background:${s.color}"></i>${s.name}</span>`).join('')}<span><i class="key" style="background:var(--big);transform:rotate(45deg) scale(.8)"></i>Month with a plan</span></div>
   </div>
   <div class="card">
     <div class="row-between"><h2>${keyLabel(sv.k)}</h2><button class="btn ghost" data-act="goto-month" data-k="${sv.k}">Open month</button></div>
@@ -644,7 +631,6 @@ function aheadView() {
     ${reasons.length ? `<div class="reasons">${reasons.map(r => `<div class="row-between small" style="padding:6px 0;border-top:1px solid var(--grid)"><span>${esc(r.text)}</span><span class="num">${r.amount ? (r.amount > 0 ? '+' : '−') + money0(Math.abs(r.amount)) : ''}</span></div>`).join('')}</div>` : '<p class="small muted" style="margin:0">A typical month, nothing unusual planned.</p>'}
     <button class="btn secondary block" style="margin-top:12px" data-act="add-event" data-month="${sv.k}">+ Plan something in ${LONG[parseKey(sv.k).m]}</button>
   </div>
-  ${cardsAheadCard(keys)}
   <div class="section-title"><h3>Your plans</h3><span class="total">${money0(plans.reduce((s, e) => s + +e.amount, 0))}</span></div>
   ${plans.length ? plans.map(planCard).join('') : '<div class="card empty">Nothing planned yet. Add a holiday, Christmas, a car bill or anything else big that you know is coming.</div>'}
   ${past.length ? `<div class="section-title"><h3>Past plans</h3><span></span></div><div class="list">${past.map(eventRow).join('')}</div>` : ''}
@@ -654,7 +640,7 @@ function aheadView() {
 function cardsAheadCard(keys) {
   const list = cards().filter(c => (c.balance > 0) || S.events.some(e => e.pay === 'card' && e.cardId === c.id && e.month >= keys[0]));
   if (!list.length) return '';
-  return `<div class="card"><h2>Credit card balances</h2><p class="sub">Forecast from today's balance, planned card spending and your monthly payments. No interest included.</p>
+  return `<div class="card"><h2>Debts</h2><p class="sub">Card balances for the next 12 months, from today's balance, planned card spending and your monthly payments. No interest included.</p>
     ${list.map(c => {
       const fc = cardForecast(c.id, 12);
       const peak = fc.reduce((a, b) => (b.bal > a.bal ? b : a));
@@ -1136,7 +1122,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '6 (20 Dec 2026)';
+const APP_VERSION = '7 (20 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.

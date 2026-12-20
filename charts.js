@@ -130,3 +130,47 @@ export function lineArea({ labels, values, color, height = 160, tickEvery = 1 })
   values.forEach((v, i) => out += `<rect class="hit" x="${x(i) - band / 2}" y="${padT}" width="${band}" height="${ih}" data-tip="${esc(`<b>${esc(labels[i])}</b><br>${money(v)}`)}"/>`);
   return out + '</svg>';
 }
+
+/**
+ * Multi-line chart on one axis with a crosshair tooltip per month.
+ * series: [{name, color, values[], dashed?: bool[]}]
+ * marks: indexes of months to highlight (shaded band + marker); tips: extra tooltip HTML per month.
+ */
+export function multiLine({ labels, series, marks = [], tips = [], height = 230, selected = -1, onSelectAttr = 'data-col' }) {
+  const W = 340, H = height, padL = 40, padR = 8, padT = 18, padB = 24;
+  const n = labels.length;
+  const ymax = niceMax(Math.max(...series.flatMap(s => s.values.map(v => v || 0))));
+  const ih = H - padT - padB, iw = W - padL - padR;
+  const band = iw / n;
+  const x = i => padL + band * i + band / 2;
+  const y = v => padT + ih - v / ymax * ih;
+  let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly line chart">`;
+  for (const i of marks) {
+    out += `<rect x="${x(i) - band / 2 + 1}" y="${padT}" width="${band - 2}" height="${ih}" rx="5" fill="var(--big)" opacity=".13"/>`;
+    out += `<path d="M${x(i)},${padT - 12} l5,5 l-5,5 l-5,-5 z" fill="var(--big)"/>`;
+  }
+  if (selected >= 0) out += `<line x1="${x(selected)}" x2="${x(selected)}" y1="${padT}" y2="${padT + ih}" stroke="var(--ink-2)" stroke-width="1"/>`;
+  for (let t = 0; t <= 4; t++) {
+    const v = ymax / 4 * t, yy = y(v);
+    out += `<line class="${t ? 'grid' : 'base'}" x1="${padL}" x2="${W - padR}" y1="${yy}" y2="${yy}"/><text x="${padL - 6}" y="${yy + 3.5}" text-anchor="end">${compact(v)}</text>`;
+  }
+  labels.forEach((l, i) => out += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle">${esc(l)}</text>`);
+  for (const s of series) {
+    for (let i = 1; i < n; i++) {
+      if (s.values[i] == null || s.values[i - 1] == null) continue;
+      const dashed = s.dashed && (s.dashed[i] || s.dashed[i - 1]);
+      out += `<line x1="${x(i - 1)}" y1="${y(s.values[i - 1])}" x2="${x(i)}" y2="${y(s.values[i])}" stroke="${s.color}" stroke-width="2" stroke-linecap="round" ${dashed ? 'stroke-dasharray="4 4"' : ''}/>`;
+    }
+    // Dots only on highlighted months and the selected month, so the lines stay clean.
+    for (const i of new Set([...marks, selected].filter(i => i >= 0))) {
+      if (s.values[i] == null) continue;
+      out += `<circle cx="${x(i)}" cy="${y(s.values[i])}" r="4" fill="${s.color}" stroke="var(--surface)" stroke-width="2"/>`;
+    }
+  }
+  labels.forEach((lab, i) => {
+    const rows = series.map(s => `<span class="tk" style="background:${s.color}"></span>${esc(s.name)} ${money0(s.values[i] || 0)}${s.dashed && s.dashed[i] ? ' (projected)' : ''}`);
+    const tip = `<b>${esc(lab)}</b><br>${rows.join('<br>')}${tips[i] ? '<br>' + tips[i] : ''}`;
+    out += `<rect class="hit" x="${x(i) - band / 2}" y="0" width="${band}" height="${H}" data-tip="${esc(tip)}" ${onSelectAttr}="${i}" tabindex="0"/>`;
+  });
+  return out + '</svg>';
+}
