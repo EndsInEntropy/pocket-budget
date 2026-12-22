@@ -21,6 +21,7 @@ function normalise(d) {
   d.events = Array.isArray(d.events) ? d.events : [];
   for (const it of d.items) it.pauses = Array.isArray(it.pauses) ? it.pauses : [];
   d.flags ??= {};
+  d.floatAdds = Array.isArray(d.floatAdds) ? d.floatAdds : [];
   // Float pot starts counting leftovers from the pay cycle you were in when it arrived.
   d.settings.floatPot ??= { start: 0, since: currentKeyFor(d.settings) };
   // v2: everyone gets a Holiday Expenses pot to save into ahead of trips.
@@ -93,6 +94,7 @@ function cycleRange(k) {
   const end = paydayIn(y, m); end.setDate(end.getDate() - 1);
   return { start, end };
 }
+const cycleLabel = k => { const r = cycleRange(k); return `${fmtShort(r.start)} to ${fmtShort(r.end)} ${r.end.getFullYear()}`; };
 function currentKey(today = new Date()) {
   const t = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const k = mkKey(t.getFullYear(), t.getMonth());
@@ -242,7 +244,7 @@ const fpSettings = () => S.settings.floatPot || { start: 0, since: currentKey() 
 /** Balance from finished months only (start + every finished month's float since the start month). */
 function floatPotRolled() {
   const { start, since } = fpSettings();
-  let bal = +start || 0;
+  let bal = (+start || 0) + (S.floatAdds || []).reduce((s, a) => s + (+a.amount || 0), 0);
   for (let k = since; k < currentKey(); k = addMonths(k, 1)) { const v = monthView(k); if (v.incomeActual > 0) bal += v.float - (v.fpDraw || 0); bal -= v.fpOver || 0; }
   return round2(bal);
 }
@@ -506,10 +508,11 @@ function homeView() {
 function floatPotCard() {
   const rolled = floatPotRolled(), free = floatPotFree(), promised = round2(rolled - free);
   const { since } = fpSettings();
+  const added = round2(S.floatAdds.reduce((s, a) => s + (+a.amount || 0), 0));
   return `<div class="card">
-    <div class="row-between"><h2>Float pot</h2><button class="btn ghost" data-act="move" data-id="${FP}">Use it</button></div>
+    <div class="row-between"><h2>Float pot</h2><span><button class="btn ghost" data-act="fp-add">Add funds</button><button class="btn ghost" data-act="move" data-id="${FP}">Use it</button></span></div>
     <div class="hero ${free < 0 ? 'neg' : ''}" style="font-size:30px">${money(free)}</div>
-    <p class="sub" style="margin:4px 0 0">Free to use${promised > 0 ? ` · ${money(promised)} already set aside for plans and moves` : ''}. Each pay cycle's leftover float lands here when it ends (a short month takes it out). Counting from ${keyLabel(since)}; change the start in Settings.</p>
+    <p class="sub" style="margin:4px 0 0">Free to use${promised > 0 ? ` · ${money(promised)} already set aside for plans and moves` : ''}. Each pay cycle's leftover float lands here when it ends (a short month takes it out). Counting from ${keyLabel(since)}; change the start in Settings.${added ? ` Includes ${money(added)} you've added.` : ''}</p>
   </div>`;
 }
 
@@ -1097,6 +1100,18 @@ function moveSheet(potId) {
     </form>`);
 }
 
+function floatAddSheet() {
+  const list = [...S.floatAdds].sort((a, b) => b.date.localeCompare(a.date));
+  openSheet(`<h2>Add to float pot</h2>
+    <p class="sub">Put money in by hand, for example spare cash or a refund. Leftover float still lands here at the end of each pay cycle.</p>
+    <form data-form="fp-add">
+      ${moneyField('amount', 'How much', '', 'required')}
+      <label class="field"><span>Note (optional)</span><input name="note" placeholder="e.g. Birthday money" autocomplete="off"></label>
+      <button class="btn block" type="submit">Add funds</button>
+    </form>
+    ${list.length ? `<h3 style="margin:18px 0 6px;font-size:14px">Added so far</h3><div class="list">${list.map(a => `<div class="item"><span class="main"><span class="title">${esc(a.note || 'Added by hand')}</span><span class="meta"><span>${fmtShort(new Date(a.date))}</span></span></span><span class="amt">${money(a.amount)}</span><button class="icon-btn" data-act="fp-add-del" data-id="${a.id}" aria-label="Remove">×</button></div>`).join('')}</div>` : ''}`);
+}
+
 function overpaySheet(id) {
   const k = ui.month, v = monthView(k);
   const o = id ? (S.months[k]?.overpays || []).find(x => x.id === id) : null;
@@ -1172,6 +1187,7 @@ function settingsSheet() {
     <div class="action-list">
       <button class="btn secondary" data-act="export">Export backup file</button>
       <button class="btn secondary" data-act="import">Import a backup file</button>
+      ${S && Object.keys(S.months).some(k => k < clearDefault()) ? '<button class="btn secondary" data-act="clear-old">Clear old months</button>' : ''}
       <button class="btn danger" data-act="reset">Erase everything on this phone</button>
     </div>`);
 }
@@ -1212,6 +1228,50 @@ function importFile() {
     } catch (e) { toast('That file couldn\'t be read: ' + e.message); }
   };
   inp.click();
+}
+
+/** Default cut-off: keep the latest pay cycle with a salary in it (budgeting ahead), or this one. */
+function clearDefault() {
+  const next = addMonths(currentKey(), 1);
+  return S.months[next]?.income.some(i => +i.amount > 0) ? next : currentKey();
+}
+function clearOldSheet() {
+  const def = clearDefault();
+  const keys = Object.keys(S.months).sort();
+  const opts = []; for (let k = addMonths(keys[0], 1); k <= addMonths(currentKey(), 1); k = addMonths(k, 1)) opts.push(k);
+  openSheet(`<h2>Clear old months</h2>
+    <p class="sub">Removes the salary, ticks, one-offs, changes and moves you entered for earlier pay cycles, plus plans dated before then. Regular payments, savings and debt balances, HMRC still owed and your float pot balance stay as they are now.</p>
+    <form data-form="clear-old">
+      <label class="field"><span>Keep from this pay cycle onwards</span><select name="keep">${opts.map(k => `<option value="${k}" ${k === def ? 'selected' : ''}>${esc(cycleLabel(k))}</option>`).join('')}</select></label>
+      <p class="small muted">Export a backup first if you might want the old months back. You can also tap Undo straight after.</p>
+      <button class="btn danger block" type="submit">Clear older months</button>
+    </form>`);
+}
+/** Remove months before `keep`, folding anything they fed into (tax owed, loan overpayments, float pot) into today's figures. */
+function clearBefore(keep) {
+  const prev = addMonths(keep, -1);
+  // Float pot: what cleared months put in becomes part of the starting balance.
+  const fp = fpSettings();
+  if (fp.since < keep) {
+    let bal = +fp.start || 0;
+    for (let k = fp.since; k < keep && k < currentKey(); k = addMonths(k, 1)) { const v = monthView(k); if (v.incomeActual > 0) bal += v.float - (v.fpDraw || 0); bal -= v.fpOver || 0; }
+    S.settings.floatPot = { start: round2(bal), since: keep };
+  }
+  // Tax owed: start again from what's left.
+  for (const it of S.items.filter(i => isTax(i) && i.until && i.from < keep)) {
+    if (it.until < keep) { it.balance = taxLeft(it, it.until); continue; }
+    it.balance = taxLeft(it, prev); it.from = keep;
+  }
+  // Loans: keep overpayments already made.
+  for (const it of S.items.filter(i => isAgreement(i) && i.debtType === 'loan')) {
+    let extra = 0;
+    for (const [mk, m] of Object.entries(S.months)) if (mk < keep && mk >= it.from) extra += (m.overpays || []).filter(o => o.debtId === it.id).reduce((s, o) => s + (+o.amount || 0) - (o.mode === 'instead' ? +it.amount || 0 : 0), 0);
+    if (extra) it.balloon = round2((+it.balloon || 0) - extra);
+  }
+  const gone = Object.keys(S.months).filter(k => k < keep);
+  for (const k of gone) delete S.months[k];
+  S.events = S.events.filter(e => e.month >= keep);
+  return gone.length;
 }
 
 let resetArmed = false;
@@ -1302,6 +1362,9 @@ const handlers = {
   move: el => moveSheet(el.dataset.id),
   'move-del': el => { const m = ensureMonth(ui.month); snapshot(); m.moves = m.moves.filter(mv => mv.id !== el.dataset.id); commit('Move undone, savings restored', true); },
   overpay: el => overpaySheet(el.dataset.id),
+  'fp-add': () => floatAddSheet(),
+  'clear-old': () => clearOldSheet(),
+  'fp-add-del': el => { snapshot(); S.floatAdds = S.floatAdds.filter(a => a.id !== el.dataset.id); commit('Removed from float pot', true); },
   'overpay-del': el => {
     const m = ensureMonth(ui.month); const o = m.overpays.find(x => x.id === el.dataset.id); if (!o) return;
     snapshot(); const pot = S.items.find(i => i.id === o.from); if (pot && pot.balance != null) pot.balance = round2(+pot.balance + +o.amount);
@@ -1359,6 +1422,15 @@ const forms = {
     }
     snapshot(); ensureMonth(ui.month).moves.push({ id: uid(), from, to, amount, note: fd.get('note').trim() });
     commit(`${money(amount)} moved from ${moveLabel(from)} to ${moveLabel(to)}`, true);
+  },
+  'clear-old': (f, fd) => {
+    const keep = fd.get('keep'); snapshot(); const n = clearBefore(keep);
+    ui.month = null; ui.insightsYear = null; commit(`Cleared ${n} month${n === 1 ? '' : 's'} before ${keyLabel(keep)}`, true);
+  },
+  'fp-add': (f, fd) => {
+    const amount = num(fd.get('amount')); if (!(amount > 0)) return toast('Enter an amount');
+    snapshot(); S.floatAdds.push({ id: uid(), date: new Date().toISOString(), amount, note: fd.get('note').trim() });
+    commit(`${money(amount)} added to your float pot`, true);
   },
   overpay: (f, fd) => {
     const m = ensureMonth(ui.month); const old = f.dataset.id ? m.overpays.find(x => x.id === f.dataset.id) : null;
@@ -1496,7 +1568,7 @@ document.addEventListener('focusin', e => { const el = e.target.closest('[data-t
 addEventListener('scroll', () => (tip.hidden = true), { passive: true });
 
 /* offline + install */
-const APP_VERSION = '23 (21 Dec 2026)';
+const APP_VERSION = '24 (22 Dec 2026)';
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   // When a new version takes over, reload once so the new code runs straight away.
